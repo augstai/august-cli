@@ -1,0 +1,33 @@
+[package]
+name = "august-cyber-cli"
+version = "0.4.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "August Cyber defensive security CLI: multi-framework API/GraphQL/MCP discovery, BYOK autonomous testing, auto-patching, byte-exact retest, and SARIF 2.1.0 CI gates"
+homepage = "https://august.so"
+repository = "https://github.com/augstai/august-cli"
+readme = "README.md"
+keywords = ["security", "pentest", "bola", "sarif", "mcp"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = ["npm/"]
+
+[lib]
+name = "august_cli"
+path = "src/august_cli.rs"
+
+[[bin]]
+name = "august"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+chrono = { version = "0.4.42", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.5.49", features = ["derive", "env"] }
+hex = "0.4.3"
+libc = "0.2.186"
+reqwest = { version = "0.12.24", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.10.9"
+url = "2.5.7"

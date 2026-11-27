@@ -1,0 +1,67 @@
+# `@augustcyber/cli`
+
+Native Rust defensive security CLI from [August Cyber](https://august.so) for multi-framework API/GraphQL/MCP attack-surface discovery, deterministic cross-account authorization (BOLA/IDOR) & SSRF testing, BYOK autonomous assessments, auto-patching with byte-exact retest, and SARIF 2.1.0 CI pull-request gates.
+
+## Quickstart
+
+```sh
+npx @augustcyber/cli routes
+```
+
+Or install globally:
+
+```sh
+npm install -g @augustcyber/cli
+august --version
+```
+
+Alternative installers:
+- **Homebrew:** `brew install augstai/tap/august`
+- **Shell installer:** `curl -fsSL https://api.august.so/install | sh`
+- **Cargo:** `cargo install august-cyber-cli`
+
+## Zero-Key Local Commands (100% Free & Offline)
+
+```sh
+# Discover routes across NestJS, GraphQL, Django/DRF, Flask/flask-restx, FastAPI, Fastify, Express, Next.js, Go, Rust & MCP
+august routes --project .
+
+# Export SARIF 2.1.0 for GitHub Code Scanning
+august routes --project . --sarif august-routes.sarif
+
+# Deterministic cross-account BOLA & loopback SSRF check (no LLM required)
+august attack --address 127.0.0.1:4000 \
+  --actor-a "Authorization: Bearer $USER_A" \
+  --actor-b "Authorization: Bearer $USER_B" \
+  --offline
+
+# Pull-request CI gate (exits 2 if exposure reproduced)
+august ci --address 127.0.0.1:4000 \
+  --actor-a "Authorization: Bearer $USER_A" \
+  --actor-b "Authorization: Bearer $USER_B" \
+  --offline --sarif results.sarif
+
+# Expose August tools over stdio MCP to Cursor, Claude Code, VS Code, Zed, or Devin
+august mcp
+```
+
+## Bring Your Own Model (BYOK)
+
+Autonomous agent testing (`august attack --agent`) and auto-patching (`august fix --apply --verify`) work with any supported provider via standard environment variables or `august login --provider <name>`:
+
+- **OpenAI:** `OPENAI_API_KEY=...`
+- **Anthropic (native Messages API):** `ANTHROPIC_API_KEY=...`
+- **OpenRouter:** `OPENROUTER_API_KEY=...`
+- **Gemini:** `GEMINI_API_KEY=...`
+- **Local Ollama:** `OLLAMA_HOST=http://127.0.0.1:11434` or `--provider ollama`
+- **August CyberCART:** `AUGUST_API_KEY=acrt_...` or `august login`
+
+## Safety Invariants
+
+- Direct sockets are strictly loopback-locked (`127.0.0.1` / `::1`).
+- Non-loopback staging targets require explicit domain verification or a scope-locked August Sandbox.
+- Release tarballs are SHA-256 verified before extraction on install.
+
+## License
+
+Apache-2.0 — see [LICENSE](https://github.com/augstai/august-cli/blob/main/LICENSE).

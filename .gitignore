@@ -1,0 +1,4 @@
+/target
+/npm/bin/august-bin
+/npm/bin/.august-version
+/npm/*.tgz

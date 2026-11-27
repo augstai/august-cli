@@ -1,0 +1,54 @@
+{
+  "name": "@augustcyber/cli",
+  "version": "0.4.0",
+  "description": "August Cyber CLI — multi-framework API/GraphQL/MCP discovery, BYOK offensive testing, auto-patching, byte-exact retest, and SARIF 2.1.0 CI gates",
+  "license": "Apache-2.0",
+  "homepage": "https://august.so",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/augstai/august-cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/augstai/august-cli/issues"
+  },
+  "bin": {
+    "august": "bin/august.js"
+  },
+  "files": [
+    "bin/august.js",
+    "scripts/install.js",
+    "README.md"
+  ],
+  "scripts": {
+    "postinstall": "node scripts/install.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ],
+  "keywords": [
+    "security",
+    "pentest",
+    "appsec",
+    "devsecops",
+    "bola",
+    "idor",
+    "rbac",
+    "sarif",
+    "mcp",
+    "api-security",
+    "ai-security",
+    "soc2",
+    "cli"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}
