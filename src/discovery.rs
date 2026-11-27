@@ -31,6 +31,10 @@ const IGNORED_DIRS: &[&str] = &[
     "spec",
     "specs",
     "e2e",
+    "e2e-test",
+    "e2e-tests",
+    "testutils",
+    "test-utils",
     "fixtures",
     "__mocks__",
     "mocks",
@@ -49,6 +53,8 @@ fn is_test_source_file(file_name: &str) -> bool {
         || lower.ends_with(".min.js")
         || lower.ends_with(".min.mjs")
         || lower.ends_with(".bundle.js")
+        || lower.ends_with(".worker.js")
+        || lower.contains("ort-wasm")
         || lower.contains(".test.")
         || lower.contains(".spec.")
         || lower.contains(".e2e.")
@@ -79,7 +85,8 @@ pub struct RepoSurface {
 }
 
 fn should_skip_dir(name: &str) -> bool {
-    IGNORED_DIRS.contains(&name)
+    let lower = name.to_ascii_lowercase();
+    IGNORED_DIRS.contains(&lower.as_str())
 }
 
 fn collect_repo_files(
@@ -171,6 +178,10 @@ pub fn materialize_probe_path(pattern: &str, sample_id: &str) -> (String, bool) 
     if pattern.starts_with("graphql:") {
         return ("/graphql".to_string(), false);
     }
+    if pattern.starts_with("trpc:") {
+        let proc = pattern.trim_start_matches("trpc:");
+        return (format!("/api/trpc/{proc}"), false);
+    }
     let clean = pattern.trim_start_matches('^').trim_end_matches('$');
     let mut segments = Vec::new();
     let mut had_param = false;
@@ -219,7 +230,10 @@ fn normalize_route_path(raw: &str) -> String {
     } else {
         format!("/{trimmed}")
     };
-    let collapsed = with_slash.replace("//", "/");
+    let mut collapsed = with_slash;
+    while collapsed.contains("//") {
+        collapsed = collapsed.replace("//", "/");
+    }
     if collapsed.len() > 1 {
         collapsed.trim_end_matches('/').to_string()
     } else {
@@ -308,7 +322,7 @@ fn extract_router_prefix(content: &str) -> Option<String> {
     None
 }
 
-fn is_public_control_path(pattern: &str) -> bool {
+fn is_public_or_exempt_from_sibling_outlier(pattern: &str) -> bool {
     let lower = pattern.to_ascii_lowercase();
     let trimmed = lower.trim_end_matches('/');
     matches!(
@@ -326,10 +340,22 @@ fn is_public_control_path(pattern: &str) -> bool {
             | "/openapi.json"
             | "/docs"
             | "/redoc"
+            | "/login"
+            | "/logout"
+            | "/register"
+            | "/signup"
     ) || trimmed.ends_with("/health")
         || trimmed.ends_with("/healthz")
+        || trimmed.ends_with("/ping")
+        || trimmed.ends_with("/login")
+        || trimmed.ends_with("/logout")
+        || trimmed.ends_with("/register")
+        || trimmed.ends_with("/callback")
         || trimmed.starts_with("/public/")
+        || trimmed.contains("/public/")
         || trimmed.starts_with("/.well-known/")
+        || trimmed.contains("/webhooks/")
+        || trimmed.contains("/oauth/")
 }
 
 fn is_route_boundary_line(trimmed: &str) -> bool {
@@ -337,6 +363,10 @@ fn is_route_boundary_line(trimmed: &str) -> bool {
         || trimmed.starts_with("@router.")
         || trimmed.starts_with("@bp.")
         || trimmed.starts_with("@api.")
+        || trimmed.starts_with("@console_ns.")
+        || trimmed.starts_with("@service_api_ns.")
+        || trimmed.starts_with("@web_ns.")
+        || trimmed.starts_with("@inner_api_ns.")
         || trimmed.starts_with("@Get(")
         || trimmed.starts_with("@Post(")
         || trimmed.starts_with("@Put(")
@@ -358,6 +388,7 @@ fn is_route_boundary_line(trimmed: &str) -> bool {
         || trimmed.starts_with("router.delete(")
         || trimmed.starts_with("fastify.get(")
         || trimmed.starts_with("fastify.post(")
+        || trimmed.starts_with("server.route(")
         || trimmed.starts_with("this.fastify.")
 }
 
@@ -365,7 +396,7 @@ fn has_file_level_router_auth(content: &str) -> bool {
     let lower = content.to_ascii_lowercase();
     let header: String = content
         .lines()
-        .take(100)
+        .take(120)
         .collect::<Vec<_>>()
         .join("\n")
         .to_ascii_lowercase();
@@ -374,7 +405,12 @@ fn has_file_level_router_auth(content: &str) -> bool {
             && (header.contains("auth") || header.contains("protect") || header.contains("guard")))
         || lower.contains("addhook('prehandler'")
         || lower.contains("addhook(\"prehandler\"")
+        || lower.contains("addhook('onrequest'")
+        || lower.contains("addhook(\"onrequest\"")
         || lower.contains("entitiesmustbeownedbycurrentproject")
+        || lower.contains(".before_request")
+        || lower.contains("method_decorators")
+        || (lower.contains("securityaccess.") && !lower.contains("securityaccess.public("))
 }
 
 fn collect_guarded_config_idents(content: &str) -> BTreeSet<String> {
@@ -382,16 +418,21 @@ fn collect_guarded_config_idents(content: &str) -> BTreeSet<String> {
     let lines: Vec<&str> = content.lines().collect();
     for (i, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("const ")
+        let rest = trimmed
+            .strip_prefix("export const ")
+            .or_else(|| trimmed.strip_prefix("const "));
+        if let Some(rest) = rest
             && let Some((name_part, _)) = rest.split_once('=')
         {
             let name = name_part.split(':').next().unwrap_or("").trim();
             if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                let end = (i + 25).min(lines.len());
+                let end = (i + 55).min(lines.len());
                 let block = lines[i..end].join("\n").to_ascii_lowercase();
                 if (block.contains("securityaccess.") && !block.contains("securityaccess.public("))
                     || block.contains("platformadminonly")
                     || block.contains("prehandler")
+                    || block.contains("verifyauth")
+                    || block.contains("onrequest")
                 {
                     idents.insert(name.to_string());
                 }
@@ -402,20 +443,23 @@ fn collect_guarded_config_idents(content: &str) -> BTreeSet<String> {
 }
 
 fn extract_handler_window(lines: &[&str], center_idx: usize) -> String {
-    // Walk up to 6 lines above, stopping if we hit an earlier route handler or empty separator after a def/closing brace
     let mut start = center_idx;
-    let min_start = center_idx.saturating_sub(6);
+    let min_start = center_idx.saturating_sub(35);
     while start > min_start {
         let prev = lines[start - 1].trim();
-        if prev.is_empty() || prev == "}" || prev.starts_with("return ") {
+        if prev.is_empty()
+            || prev == "}"
+            || prev.starts_with("return ")
+            || prev.starts_with("def ")
+            || prev.starts_with("async def ")
+        {
             break;
         }
         start -= 1;
     }
 
-    // Walk down up to 35 lines, stopping at the next route decorator / registration or next top-level def/function
     let mut end = (center_idx + 1).min(lines.len());
-    let max_end = (center_idx + 36).min(lines.len());
+    let max_end = (center_idx + 40).min(lines.len());
     let mut saw_def = false;
     while end < max_end {
         let t = lines[end].trim();
@@ -443,11 +487,11 @@ fn detect_auth_hint_ex(
     let window = extract_handler_window(lines, center_idx);
     let lower = window.to_ascii_lowercase();
 
-    // Explicit public overrides class/file auth
     if lower.contains("securityaccess.public(")
         || lower.contains("publicendpointguard")
         || lower.contains("allowany")
         || lower.contains("@public()")
+        || lower.contains("publicprocedure")
     {
         return false;
     }
@@ -456,7 +500,6 @@ fn detect_auth_hint_ex(
         return true;
     }
 
-    // Check Fastify/Express referenced route config constants (e.g. app.get('/', GetPlatformWebhookRequest, ...))
     for ident in guarded_configs {
         if window.contains(ident) {
             return true;
@@ -476,6 +519,7 @@ fn detect_auth_hint_ex(
         "require_admin",
         "require_user",
         "current_user",
+        "current_account_with_tenant",
         "auth.protect",
         "depends(get_verified_user",
         "depends(get_admin_user",
@@ -486,12 +530,28 @@ fn detect_auth_hint_ex(
         "depends(get_scim_auth",
         "securityaccess.",
         "prehandler",
+        "onrequest",
+        "verifyauth(",
         "platformadminonly",
         "login_required",
         "admin_required",
         "is_admin_or_owner_required",
+        "edit_permission_required",
         "rbac_permission_required",
         "permission_required",
+        "setup_required",
+        "account_initialization_required",
+        "service_api_account_admission",
+        "account_admission",
+        "web_app_auth",
+        "validate_app_token",
+        "validate_dataset_token",
+        "validate_and_get_api_token",
+        "api_key_required",
+        "token_required",
+        "jwt_required",
+        "auth_required",
+        "cloud_edition_billing_resource_check",
         "allow_permission",
         "permission_classes",
         "workspaceuserpermission",
@@ -506,6 +566,8 @@ fn detect_auth_hint_ex(
         "accesspolicyguard",
         "userauthguard",
         "adminpanelguard",
+        "protectedprocedure",
+        "protectedprojectprocedure",
         "@roles(",
         "requireadmin",
         "is_admin",
@@ -532,8 +594,6 @@ fn has_admin_guard_hint(lines: &[&str], center_idx: usize, guarded_configs: &BTr
         "role != \"admin\"",
         "role == 'admin'",
         "role != 'admin'",
-        "\"admin\"",
-        "'admin'",
     ]
     .iter()
     .any(|n| lower.contains(n))
@@ -607,20 +667,103 @@ fn derive_nextjs_pattern(rel_path: &str) -> String {
     }
 }
 
-/// Pass 1: Build cross-file mount prefix maps for Fastify/Express (`register(ctrl, { prefix })`),
-/// Flask (`register_blueprint(bp, url_prefix=...)`), and Django (`path("prefix/", include("mod.urls"))`).
+/// Pass 0: Collect TypeScript string enum & const maps (e.g. `enum ApiPath { Foo = 'rest/foo' }`)
+/// so NestJS `@Controller(ApiPath.Foo)` and `` `${ApiPath.Foo}/bar` `` resolve to real mounted paths.
+fn build_ts_enum_map(file_contents: &[(String, String)]) -> BTreeMap<String, String> {
+    let mut enums: BTreeMap<String, String> = BTreeMap::new();
+    for (rel, content) in file_contents {
+        if !(rel.ends_with(".ts") || rel.ends_with(".js") || rel.ends_with(".mjs")) {
+            continue;
+        }
+        let lines: Vec<&str> = content.lines().collect();
+        let mut active_enum: Option<String> = None;
+        for line in &lines {
+            let t = line.trim();
+            if let Some(rest) = t
+                .strip_prefix("export enum ")
+                .or_else(|| t.strip_prefix("enum "))
+            {
+                let name = rest.split([' ', '{']).next().unwrap_or("").trim();
+                if !name.is_empty() && t.contains('{') {
+                    active_enum = Some(name.to_string());
+                }
+                continue;
+            }
+            if active_enum.is_some() && t.starts_with('}') {
+                active_enum = None;
+                continue;
+            }
+            if let Some(ref ename) = active_enum
+                && let Some((k, v)) = t.split_once('=')
+                && let Some(val) = extract_first_quoted(v)
+            {
+                let key = k.trim();
+                if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    enums.insert(format!("{ename}.{key}"), val);
+                }
+            }
+        }
+    }
+    enums
+}
+
+fn resolve_ts_template_expr(raw: &str, ts_enums: &BTreeMap<String, String>) -> String {
+    let mut out = raw.to_string();
+    let mut guard = 0;
+    while let Some(start) = out.find("${")
+        && guard < 8
+    {
+        guard += 1;
+        let rest = &out[start + 2..];
+        let Some(end) = rest.find('}') else {
+            break;
+        };
+        let expr = rest[..end].trim();
+        let replacement = if let Some(val) = ts_enums.get(expr) {
+            val.clone()
+        } else if let Some((_, member)) = expr.rsplit_once('.') {
+            // Fallback: convert PascalCase enum member (e.g. ApiPath.Rest -> rest)
+            let mut slug = String::new();
+            for (i, ch) in member.chars().enumerate() {
+                if ch.is_uppercase() && i > 0 {
+                    slug.push('-');
+                }
+                slug.push(ch.to_ascii_lowercase());
+            }
+            slug
+        } else {
+            format!(":{expr}")
+        };
+        out.replace_range(start..start + 2 + end + 1, &replacement);
+    }
+    out
+}
+
+/// Pass 1: Build cross-file mount prefix maps for:
+/// - Fastify/Express (`register(ctrl, { prefix })` including nested multi-hop chains)
+/// - Flask (`Blueprint(..., url_prefix=...)` in package `__init__.py` or blueprint module)
+/// - Django (recursive `path("prefix/", include("mod.urls"))` DAG + package `urls/*.py` inheritance)
 fn build_mount_prefix_map(file_contents: &[(String, String)]) -> BTreeMap<String, String> {
-    let mut prefix_by_rel: BTreeMap<String, String> = BTreeMap::new();
-    let mut django_include_prefix: BTreeMap<String, String> = BTreeMap::new();
+    let mut ts_edges: Vec<(String, String, String)> = Vec::new(); // (from_stem, to_stem, prefix)
+    let mut flask_dir_prefix: BTreeMap<String, String> = BTreeMap::new();
+    let mut flask_bp_var_prefix: BTreeMap<String, String> = BTreeMap::new();
+    let mut django_edges: Vec<(String, String, String)> = Vec::new(); // (from_mod, to_mod, prefix)
+    let mut django_url_files: BTreeSet<String> = BTreeSet::new();
 
     for (rel, content) in file_contents {
-        // TS/JS Fastify `register(ident, { prefix: '/v1/...' })` & Express `use('/v1/...', ident)`
+        // 1. TS/JS Fastify `register(ident, { prefix: '/v1/...' })`
         if rel.ends_with(".ts") || rel.ends_with(".js") || rel.ends_with(".mjs") {
             let mut imports: BTreeMap<String, String> = BTreeMap::new();
             let base_dir = Path::new(rel).parent().unwrap_or_else(|| Path::new(""));
+            let from_stem = rel
+                .trim_end_matches(".ts")
+                .trim_end_matches(".js")
+                .trim_end_matches(".mjs")
+                .to_string();
             for line in content.lines() {
                 let t = line.trim();
-                if t.starts_with("import ") && t.contains(" from ")
+                if t.starts_with("import ")
+                    && t.contains(" from ")
                     && let Some((_, from_part)) = t.split_once(" from ")
                     && let Some(spec) = extract_first_quoted(from_part)
                 {
@@ -648,7 +791,7 @@ fn build_mount_prefix_map(file_contents: &[(String, String)]) -> BTreeMap<String
             let lines: Vec<&str> = content.lines().collect();
             for (idx, line) in lines.iter().enumerate() {
                 if line.contains(".register(") {
-                    let window = lines[idx..(idx + 4).min(lines.len())].join(" ");
+                    let window = lines[idx..(idx + 5).min(lines.len())].join(" ");
                     if let Some(reg_pos) = window.find(".register(") {
                         let after = &window[reg_pos + ".register(".len()..];
                         let ident = after
@@ -661,7 +804,7 @@ fn build_mount_prefix_map(file_contents: &[(String, String)]) -> BTreeMap<String
                         {
                             let norm = normalize_route_path(&pref);
                             if norm != "/" {
-                                prefix_by_rel.entry(target_stem.clone()).or_insert(norm);
+                                ts_edges.push((from_stem.clone(), target_stem.clone(), norm));
                             }
                         }
                     }
@@ -669,23 +812,54 @@ fn build_mount_prefix_map(file_contents: &[(String, String)]) -> BTreeMap<String
             }
         }
 
-        // Django `path("api/workspaces/", include("plane.app.urls"))`
-        if rel.ends_with(".py") && (rel.ends_with("urls.py") || rel.contains("/urls/")) {
+        // 2. Flask `Blueprint(..., url_prefix="/console/api")` in `__init__.py` or blueprint files
+        if rel.ends_with(".py") {
             let lines: Vec<&str> = content.lines().collect();
             for (idx, line) in lines.iter().enumerate() {
-                if (line.contains("path(") || line.contains("re_path(")) && line.contains("include(")
-                {
-                    let window = lines[idx..(idx + 3).min(lines.len())].join(" ");
-                    if let Some(p_pos) = window.find("path(")
-                        && let Some(inc_pos) = window.find("include(")
+                if line.contains("Blueprint(") {
+                    let window = lines[idx..(idx + 5).min(lines.len())].join(" ");
+                    if let Some(up_pos) = window.find("url_prefix")
+                        && let Some(pref) = extract_first_quoted(&window[up_pos..])
                     {
-                        let p_arg = extract_first_quoted(&window[p_pos + 5..inc_pos]);
-                        let m_arg = extract_first_quoted(&window[inc_pos + 8..]);
-                        if let (Some(pref), Some(mod_path)) = (p_arg, m_arg) {
-                            let mod_rel = mod_path.replace('.', "/");
-                            let clean_pref = normalize_route_path(&pref);
-                            if clean_pref != "/" {
-                                django_include_prefix.insert(mod_rel, clean_pref);
+                        let norm = normalize_route_path(&pref);
+                        if norm != "/" {
+                            if let Some((lhs, _)) = line.split_once('=') {
+                                let var = lhs.trim();
+                                if !var.is_empty()
+                                    && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                                {
+                                    flask_bp_var_prefix.insert(var.to_string(), norm.clone());
+                                }
+                            }
+                            if let Some(dir) = Path::new(rel).parent() {
+                                let dir_str = dir.to_string_lossy().replace('\\', "/");
+                                if !dir_str.is_empty() {
+                                    flask_dir_prefix.entry(dir_str).or_insert(norm);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Django `path("api/", include("plane.app.urls"))`
+            if rel.ends_with("urls.py") || rel.contains("/urls/") {
+                let py_mod = rel.trim_end_matches(".py").trim_end_matches("/__init__").to_string();
+                django_url_files.insert(py_mod.clone());
+                for (idx, line) in lines.iter().enumerate() {
+                    if (line.contains("path(") || line.contains("re_path("))
+                        && line.contains("include(")
+                    {
+                        let window = lines[idx..(idx + 4).min(lines.len())].join(" ");
+                        if let Some(p_pos) = window.find("path(")
+                            && let Some(inc_pos) = window.find("include(")
+                        {
+                            let p_arg = extract_first_quoted(&window[p_pos + 5..inc_pos]);
+                            let m_arg = extract_first_quoted(&window[inc_pos + 8..]);
+                            if let (Some(pref), Some(mod_path)) = (p_arg, m_arg) {
+                                let mod_rel = mod_path.replace('.', "/");
+                                let clean_pref = normalize_route_path(&pref);
+                                django_edges.push((py_mod.clone(), mod_rel, clean_pref));
                             }
                         }
                     }
@@ -694,34 +868,106 @@ fn build_mount_prefix_map(file_contents: &[(String, String)]) -> BTreeMap<String
         }
     }
 
-    // Match resolved stems and Django include module paths against actual repo relative paths
-    let mut final_map: BTreeMap<String, String> = BTreeMap::new();
-    for (rel, _) in file_contents {
-        let stem = rel
-            .trim_end_matches(".ts")
-            .trim_end_matches(".js")
-            .trim_end_matches(".mjs");
-        if let Some(pref) = prefix_by_rel.get(stem) {
-            final_map.insert(rel.clone(), pref.clone());
-        } else {
-            // Also check suffix match for monorepo path aliases
-            for (k, pref) in &prefix_by_rel {
-                if !k.is_empty() && (stem == k || stem.ends_with(&format!("/{k}"))) {
-                    final_map.insert(rel.clone(), pref.clone());
-                    break;
-                }
-            }
-        }
-        if rel.ends_with(".py") {
-            let py_stem = rel.trim_end_matches(".py").trim_end_matches("/__init__");
-            for (mod_rel, pref) in &django_include_prefix {
-                if py_stem == mod_rel || py_stem.ends_with(&format!("/{mod_rel}")) {
-                    final_map.insert(rel.clone(), pref.clone());
-                    break;
+    // Compose multi-hop Fastify prefixes (up to 4 hops)
+    let mut ts_prefix_by_stem: BTreeMap<String, String> = BTreeMap::new();
+    for (_, to, pref) in &ts_edges {
+        ts_prefix_by_stem.entry(to.clone()).or_insert_with(|| pref.clone());
+    }
+    for _ in 0..4 {
+        let snapshot = ts_prefix_by_stem.clone();
+        for (from, to, pref) in &ts_edges {
+            if let Some(parent_pref) = snapshot.get(from) {
+                let composed = join_prefix(Some(parent_pref), pref);
+                ts_prefix_by_stem.insert(to.clone(), composed);
+            } else {
+                // Also match `foo/index` when edge starts from `foo/index` and parent points to `foo`
+                let from_dir = from.trim_end_matches("/index");
+                if let Some(parent_pref) = snapshot.get(from_dir) {
+                    let composed = join_prefix(Some(parent_pref), pref);
+                    ts_prefix_by_stem.insert(to.clone(), composed);
                 }
             }
         }
     }
+
+    // Compose multi-hop Django include DAG (up to 4 hops)
+    let mut django_prefix_by_mod: BTreeMap<String, String> = BTreeMap::new();
+    for (_, to, pref) in &django_edges {
+        if pref != "/" {
+            django_prefix_by_mod.entry(to.clone()).or_insert_with(|| pref.clone());
+        }
+    }
+    for _ in 0..4 {
+        let snapshot = django_prefix_by_mod.clone();
+        for (from, to, pref) in &django_edges {
+            if let Some(parent_pref) = snapshot.get(from) {
+                let composed = join_prefix(Some(parent_pref), pref);
+                if composed != "/" {
+                    django_prefix_by_mod.insert(to.clone(), composed);
+                }
+            }
+        }
+    }
+
+    // Map prefixes onto concrete repo relative file paths
+    let mut final_map: BTreeMap<String, String> = BTreeMap::new();
+    for (rel, _) in file_contents {
+        if rel.ends_with(".ts") || rel.ends_with(".js") || rel.ends_with(".mjs") {
+            let stem = rel
+                .trim_end_matches(".ts")
+                .trim_end_matches(".js")
+                .trim_end_matches(".mjs");
+            if let Some(pref) = ts_prefix_by_stem.get(stem) {
+                final_map.insert(rel.clone(), pref.clone());
+            } else {
+                for (k, pref) in &ts_prefix_by_stem {
+                    if !k.is_empty()
+                        && (stem == k
+                            || stem.ends_with(&format!("/{k}"))
+                            || stem.trim_end_matches("/index") == k)
+                    {
+                        final_map.insert(rel.clone(), pref.clone());
+                        break;
+                    }
+                }
+            }
+        } else if rel.ends_with(".py") {
+            // Check Django include DAG first (exact match or package directory match, e.g. `plane/app/urls/issue.py` inherits `plane/app/urls`)
+            let py_stem = rel.trim_end_matches(".py").trim_end_matches("/__init__");
+            let mut matched_django: Option<(usize, String)> = None;
+            for (mod_rel, pref) in &django_prefix_by_mod {
+                if py_stem == mod_rel
+                    || py_stem.ends_with(&format!("/{mod_rel}"))
+                    || py_stem.starts_with(&format!("{mod_rel}/"))
+                    || py_stem.contains(&format!("/{mod_rel}/"))
+                {
+                    let specificity = mod_rel.len();
+                    if matched_django.as_ref().is_none_or(|(best, _)| specificity > *best) {
+                        matched_django = Some((specificity, pref.clone()));
+                    }
+                }
+            }
+            if let Some((_, pref)) = matched_django {
+                final_map.insert(rel.clone(), pref);
+                continue;
+            }
+
+            // Check Flask package Blueprint directory prefix (longest ancestor directory match)
+            let mut best_flask: Option<(usize, String)> = None;
+            for (dir_rel, pref) in &flask_dir_prefix {
+                if rel.starts_with(&format!("{dir_rel}/")) {
+                    let specificity = dir_rel.len();
+                    if best_flask.as_ref().is_none_or(|(best, _)| specificity > *best) {
+                        best_flask = Some((specificity, pref.clone()));
+                    }
+                }
+            }
+            if let Some((_, pref)) = best_flask {
+                final_map.insert(rel.clone(), pref);
+            }
+        }
+    }
+    let _ = flask_bp_var_prefix;
     final_map
 }
 
@@ -819,7 +1065,11 @@ fn collect_python_class_http_methods(lines: &[&str]) -> BTreeMap<String, Vec<(St
     map
 }
 
-fn extract_nestjs_decorator_arg(line: &str, decorator: &str) -> Option<String> {
+fn extract_nestjs_decorator_arg(
+    line: &str,
+    decorator: &str,
+    ts_enums: &BTreeMap<String, String>,
+) -> Option<String> {
     let pos = line.find(decorator)?;
     let after = &line[pos + decorator.len()..];
     let close = after.find(')').unwrap_or(after.len());
@@ -828,13 +1078,22 @@ fn extract_nestjs_decorator_arg(line: &str, decorator: &str) -> Option<String> {
         return Some("/".to_string());
     }
     if let Some(q) = extract_first_quoted(arg) {
-        return Some(q);
+        return Some(resolve_ts_template_expr(&q, ts_enums));
     }
-    // Handle enum tokens like `@Controller(ApiPath.ApplicationRegistrationClaim)`
+    if let Some(val) = ts_enums.get(arg) {
+        return Some(val.clone());
+    }
     if let Some(last_seg) = arg.rsplit('.').next() {
         let clean = last_seg.trim();
         if !clean.is_empty() && clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Some(format!("/{}", clean.to_ascii_lowercase()));
+            let mut slug = String::new();
+            for (i, ch) in clean.chars().enumerate() {
+                if ch.is_uppercase() && i > 0 {
+                    slug.push('-');
+                }
+                slug.push(ch.to_ascii_lowercase());
+            }
+            return Some(format!("/{slug}"));
         }
     }
     Some("/".to_string())
@@ -874,8 +1133,25 @@ fn extract_django_as_view_methods(snippet: &str) -> Vec<String> {
 }
 
 fn extract_mcp_tools(rel_path: &str, lines: &[&str], out: &mut Vec<String>) {
+    let mut in_block_comment = false;
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
+        if in_block_comment {
+            if trimmed.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("/*") {
+            if !trimmed.contains("*/") {
+                in_block_comment = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*') {
+            continue;
+        }
+
         if (trimmed.contains("server.tool(") || trimmed.contains("server.registerTool("))
             && let Some(name) = extract_first_quoted(trimmed)
             && !name.is_empty()
@@ -899,27 +1175,31 @@ fn extract_mcp_tools(rel_path: &str, lines: &[&str], out: &mut Vec<String>) {
             }
             continue;
         }
-        // Static TS/JS MCP tool schemas (`name: TOOL_NAMES.FOO` or `name: "foo"` near `inputSchema`)
         if (trimmed.starts_with("name:") || trimmed.contains(" name:"))
             && !trimmed.contains("inputSchema")
         {
-            let window = lines[idx..(idx + 12).min(lines.len())].join(" ");
-            if window.contains("inputSchema") {
-                if let Some(after_name) = trimmed.split("name:").nth(1) {
-                    if let Some(q) = extract_first_quoted(after_name) {
-                        if !q.is_empty() && q.len() <= 64 && !q.contains(' ') {
-                            out.push(format!("{rel_path}:{}: {q}", idx + 1));
-                        }
-                    } else {
-                        let tok = after_name
-                            .trim()
-                            .trim_end_matches(',')
-                            .trim();
-                        if tok.starts_with("TOOL_NAMES.") {
-                            let short = tok.trim_start_matches("TOOL_NAMES.");
-                            if !short.is_empty() {
-                                out.push(format!("{rel_path}:{}: {short}", idx + 1));
-                            }
+            let window = lines[idx..(idx + 12).min(lines.len())]
+                .iter()
+                .filter(|l| {
+                    let lt = l.trim();
+                    !lt.starts_with("//") && !lt.starts_with('*')
+                })
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if window.contains("inputSchema")
+                && let Some(after_name) = trimmed.split("name:").nth(1)
+            {
+                if let Some(q) = extract_first_quoted(after_name) {
+                    if !q.is_empty() && q.len() <= 64 && !q.contains(' ') {
+                        out.push(format!("{rel_path}:{}: {q}", idx + 1));
+                    }
+                } else {
+                    let tok = after_name.trim().trim_end_matches(',').trim();
+                    if tok.starts_with("TOOL_NAMES.") {
+                        let short = tok.trim_start_matches("TOOL_NAMES.");
+                        if !short.is_empty() {
+                            out.push(format!("{rel_path}:{}: {short}", idx + 1));
                         }
                     }
                 }
@@ -934,32 +1214,47 @@ fn inspect_sink_leads(rel_path: &str, content: &str, lines: &[&str], surface: &m
         || content.contains("urllib.parse.quote")
         || content.contains("url.PathEscape");
     let lower_rel = rel_path.to_ascii_lowercase();
-    let is_template_or_prompt_file = lower_rel.contains("prompt")
+    let is_noise_file = lower_rel.contains("prompt")
         || lower_rel.contains("template")
         || lower_rel.contains("email-sender")
-        || lower_rel.contains("cache");
+        || lower_rel.contains("cache")
+        || lower_rel.contains("domain-helper")
+        || lower_rel.contains("element-marker")
+        || lower_rel.contains("is-metadata-rest")
+        || lower_rel.contains("locales/")
+        || lower_rel.contains("/i18n/")
+        || lower_rel.contains("testutils");
+    if is_noise_file {
+        return;
+    }
 
     for (idx, line) in lines.iter().enumerate() {
         if surface.sink_leads.len() >= 40 {
             break;
         }
         let trimmed = line.trim();
+        if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*') {
+            continue;
+        }
         let lower_trimmed = trimmed.to_ascii_lowercase();
 
-        // 1. CORS prefix bypass: require CORS/Origin context, not generic SSRF/URL checks
-        if lower_trimmed.contains("startswith(")
-            && (lower_trimmed.contains("origin")
-                || ((lower_trimmed.contains("127.0.0.1") || lower_trimmed.contains("localhost"))
-                    && {
-                        let s = idx.saturating_sub(5);
-                        let e = (idx + 5).min(lines.len());
-                        let ctx = lines[s..e].join(" ").to_ascii_lowercase();
-                        ctx.contains("cors")
-                            || ctx.contains("access-control-allow-origin")
-                            || ctx.contains("allowedorigin")
-                            || ctx.contains("headers.origin")
-                            || ctx.contains("req.headers['origin']")
-                    }))
+        // 1. CORS prefix bypass: strictly require CORS/Origin header validation context
+        if lower_trimmed.contains("origin.startswith(")
+            || (lower_trimmed.contains("startswith(")
+                && (lower_trimmed.contains("127.0.0.1") || lower_trimmed.contains("localhost"))
+                && !lower_trimmed.contains("url.startswith")
+                && !lower_trimmed.contains("path.startswith")
+                && !lower_trimmed.contains("pathname.startswith")
+                && {
+                    let s = idx.saturating_sub(6);
+                    let e = (idx + 6).min(lines.len());
+                    let ctx = lines[s..e].join(" ").to_ascii_lowercase();
+                    ctx.contains("cors")
+                        || ctx.contains("access-control-allow-origin")
+                        || ctx.contains("allowedorigin")
+                        || ctx.contains("headers.origin")
+                        || ctx.contains("req.headers['origin']")
+                })
         {
             surface.sink_leads.push(format!(
                 "{rel_path}:{}: [cors-prefix-bypass] Loopback/CORS origin matched with startsWith()",
@@ -980,54 +1275,54 @@ fn inspect_sink_leads(rel_path: &str, content: &str, lines: &[&str], surface: &m
                 idx + 1
             ));
         } else if !file_has_url_encoding
-            && !is_template_or_prompt_file
             && (trimmed.contains("/api/") || trimmed.contains("/v2/"))
             && ((trimmed.contains("f\"") && trimmed.contains("/{"))
                 || (trimmed.contains("f'") && trimmed.contains("/{"))
                 || (trimmed.contains('`') && trimmed.contains("/${")))
             && !lower_trimmed.contains("path.join")
             && !lower_trimmed.contains("readfile")
-            && !lower_trimmed.contains("prompts/")
-            && !lower_trimmed.contains("templates/")
             && !lower_trimmed.contains("cache")
-            && !lower_trimmed.contains(".md")
-            && !lower_trimmed.contains(".html")
-            && !lower_trimmed.contains(".hbs")
+            && !lower_trimmed.contains("tenant_id")
+            && !lower_trimmed.contains("workspace_id")
+            && !lower_trimmed.contains("app_id")
+            && !lower_trimmed.contains("dataset_id")
+            && !lower_trimmed.contains("provider")
+            && !lower_trimmed.contains("base_url")
             && {
                 let s = idx.saturating_sub(2);
                 let e = (idx + 3).min(lines.len());
                 let ctx = lines[s..e].join(" ").to_ascii_lowercase();
-                ctx.contains("http")
-                    || ctx.contains("fetch(")
-                    || ctx.contains("axios")
-                    || ctx.contains("requests.")
+                ctx.contains("requests.")
                     || ctx.contains("httpx.")
-                    || ctx.contains("client.")
-                    || ctx.contains("url")
-                    || ctx.contains("endpoint")
+                    || ctx.contains("axios.")
+                    || ctx.contains("fetch(")
             }
         {
             surface.sink_leads.push(format!(
-                "{rel_path}:{}: [unencoded-url-path] Dynamic HTTP API path segment without URL encoding in file",
+                "{rel_path}:{}: [unencoded-url-path] Outbound HTTP API path segment without URL encoding",
                 idx + 1
             ));
-        } else if (lower_trimmed.contains("callback") && lower_trimmed.contains("@get("))
-            || (lower_trimmed.contains("callback") && lower_trimmed.contains("route("))
+        } else if lower_trimmed.contains("callback")
+            && (lower_trimmed.contains("@get(")
+                || lower_trimmed.contains("route(")
+                || lower_trimmed.contains("url:"))
         {
-            let e = (idx + 35).min(lines.len());
+            let e = (idx + 40).min(lines.len());
             let ctx = lines[idx..e].join("\n").to_ascii_lowercase();
             let is_public_oauth = ctx.contains("state")
                 && ctx.contains("code")
                 && (ctx.contains("publicendpointguard")
                     || ctx.contains("securityaccess.public")
-                    || ctx.contains("oauth")
-                    || ctx.contains("claim"));
+                    || ctx.contains("claim")
+                    || ctx.contains("oauth_callback"));
             let binds_browser_session = ctx.contains("sessioncookie")
                 || ctx.contains("session_token")
                 || ctx.contains("resolvesession")
+                || ctx.contains("req.session")
                 || ctx.contains("req.cookies")
                 || ctx.contains("request.cookies")
-                || ctx.contains("state_cookie");
+                || ctx.contains("state_cookie")
+                || ctx.contains("state_key");
             if is_public_oauth && !binds_browser_session {
                 surface.sink_leads.push(format!(
                     "{rel_path}:{}: [oauth-callback-csrf] Public OAuth callback consumes state without browser-session binding",
@@ -1038,11 +1333,377 @@ fn inspect_sink_leads(rel_path: &str, content: &str, lines: &[&str], surface: &m
     }
 }
 
+fn parse_fastify_object_route(
+    lines: &[&str],
+    idx: usize,
+) -> Option<(Vec<String>, String, usize)> {
+    let end = (idx + 24).min(lines.len());
+    let block = lines[idx..end].join("\n");
+    let mut url: Option<String> = None;
+    let mut methods: Vec<String> = Vec::new();
+    for line in &lines[idx..end] {
+        let t = line.trim();
+        if url.is_none()
+            && (t.starts_with("url:") || t.starts_with("path:"))
+            && let Some(q) = extract_first_quoted(t)
+        {
+            url = Some(q);
+        }
+        if methods.is_empty() && t.starts_with("method:") {
+            let after = &t["method:".len()..];
+            let upper = after.to_ascii_uppercase();
+            for m in ["GET", "POST", "PUT", "PATCH", "DELETE", "ALL", "HEAD"] {
+                if upper.contains(&format!("\"{m}\"")) || upper.contains(&format!("'{m}'")) {
+                    methods.push(m.to_string());
+                }
+            }
+        }
+        if t.starts_with("handler:") {
+            break;
+        }
+    }
+    let _ = block;
+    let u = url?;
+    if methods.is_empty() {
+        methods.push("GET".to_string());
+    }
+    Some((methods, u, idx + 1))
+}
+
+fn inspect_go_file(
+    rel_path: &str,
+    lines: &[&str],
+    sample_id: &str,
+    file_router_auth: bool,
+    guarded_configs: &BTreeSet<String>,
+    surface: &mut RepoSurface,
+) {
+    // Track Gin `api := r.Group("/api/v1")` and Chi `c.Route("/chi/v1", func(cr chi.Router) { ... })`
+    let mut group_prefixes: BTreeMap<String, String> = BTreeMap::new();
+    let mut active_chi_var: Option<(String, String)> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        if trimmed.contains(".Group(")
+            && let Some((lhs, rhs)) = trimmed.split_once(":=")
+            && let Some(pref) = extract_first_quoted(rhs)
+        {
+            let var = lhs.trim().to_string();
+            let base_var = rhs.split('.').next().unwrap_or("").trim();
+            let full = join_prefix(group_prefixes.get(base_var).map(String::as_str), &pref);
+            group_prefixes.insert(var, full);
+            continue;
+        }
+        if trimmed.contains(".Route(")
+            && trimmed.contains("func(")
+            && let Some(pref) = extract_first_quoted(trimmed)
+        {
+            if let Some(fpos) = trimmed.find("func(") {
+                let after = &trimmed[fpos + 5..];
+                let param_var = after
+                    .split([' ', ','])
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .trim();
+                if !param_var.is_empty() {
+                    active_chi_var = Some((param_var.to_string(), normalize_route_path(&pref)));
+                }
+            }
+            continue;
+        }
+        if trimmed == "})" {
+            active_chi_var = None;
+            continue;
+        }
+
+        for (needle, method, fw) in [
+            (".GET(", "GET", "go_gin"),
+            (".POST(", "POST", "go_gin"),
+            (".PUT(", "PUT", "go_gin"),
+            (".PATCH(", "PATCH", "go_gin"),
+            (".DELETE(", "DELETE", "go_gin"),
+            (".Get(", "GET", "go_chi"),
+            (".Post(", "POST", "go_chi"),
+            (".Put(", "PUT", "go_chi"),
+            (".Patch(", "PATCH", "go_chi"),
+            (".Delete(", "DELETE", "go_chi"),
+            ("HandleFunc(", "GET", "go_http"),
+        ] {
+            if let Some(pos) = trimmed.find(needle)
+                && let Some(raw_path) = extract_quoted_path(&trimmed[pos..])
+            {
+                let recv = trimmed[..pos].trim();
+                let prefix = group_prefixes.get(recv).map(String::as_str).or_else(|| {
+                    active_chi_var
+                        .as_ref()
+                        .and_then(|(v, p)| (v == recv).then_some(p.as_str()))
+                });
+                let full_pattern = join_prefix(prefix, &raw_path);
+                let (probe_path, has_param) = materialize_probe_path(&full_pattern, sample_id);
+                surface.routes.push(DiscoveredRoute {
+                    method: method.to_string(),
+                    pattern: full_pattern,
+                    probe_path,
+                    framework: fw,
+                    source: rel_path.to_string(),
+                    line: (idx + 1) as u32,
+                    has_param,
+                    has_auth_hint: detect_auth_hint_ex(lines, idx, file_router_auth, false, guarded_configs),
+                    sibling_rbac_outlier: false,
+                });
+                break;
+            }
+        }
+    }
+}
+
+fn inspect_rust_file(
+    rel_path: &str,
+    content: &str,
+    lines: &[&str],
+    sample_id: &str,
+    file_router_auth: bool,
+    guarded_configs: &BTreeSet<String>,
+    surface: &mut RepoSurface,
+) {
+    // Pass 1: collect `.nest("/api/v1", users_router())` function prefixes inside the file
+    let mut fn_nest_prefix: BTreeMap<String, String> = BTreeMap::new();
+    let mut rest = content;
+    while let Some(npos) = rest.find(".nest(") {
+        let after = &rest[npos + ".nest(".len()..];
+        let close = after.find(')').unwrap_or(after.len());
+        let args = &after[..close];
+        if let Some((first, second)) = args.split_once(',')
+            && let Some(pref) = extract_first_quoted(first)
+        {
+            let target_fn = second
+                .trim()
+                .split('(')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !target_fn.is_empty()
+                && target_fn.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                fn_nest_prefix.insert(target_fn.to_string(), normalize_route_path(&pref));
+            }
+        }
+        rest = &after[close.min(after.len())..];
+    }
+
+    let mut current_fn: Option<String> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        if let Some(fpos) = trimmed.find("fn ")
+            && (fpos == 0 || trimmed.starts_with("pub ") || trimmed.starts_with("async "))
+        {
+            let after_fn = &trimmed[fpos + 3..];
+            let fname = after_fn.split(['(', '<', ' ']).next().unwrap_or("").trim();
+            if !fname.is_empty() {
+                current_fn = Some(fname.to_string());
+            }
+        }
+        let fn_prefix = current_fn
+            .as_deref()
+            .and_then(|f| fn_nest_prefix.get(f))
+            .map(String::as_str);
+
+        // Axum `.route("/path", get(h).post(h2))` — scope strictly to this `.route(...)` call
+        if let Some(rpos) = trimmed.find(".route(")
+            && let Some(raw_path) = extract_quoted_path(&trimmed[rpos..])
+        {
+            let tail = &trimmed[rpos + ".route(".len()..];
+            let open_cnt = tail.bytes().filter(|&b| b == b'(').count() + 1;
+            let close_cnt = tail.bytes().filter(|&b| b == b')').count();
+            let window = if close_cnt >= open_cnt {
+                tail.to_string()
+            } else {
+                lines[idx..(idx + 3).min(lines.len())].join(" ")
+            };
+            let mut methods = Vec::new();
+            for (pat, m) in [
+                ("get(", "GET"),
+                ("post(", "POST"),
+                ("put(", "PUT"),
+                ("patch(", "PATCH"),
+                ("delete(", "DELETE"),
+            ] {
+                if window.contains(pat) {
+                    methods.push(m.to_string());
+                }
+            }
+            if methods.is_empty() {
+                methods.push("GET".to_string());
+            }
+            let full_pattern = join_prefix(fn_prefix, &raw_path);
+            let (probe_path, has_param) = materialize_probe_path(&full_pattern, sample_id);
+            let auth = detect_auth_hint_ex(lines, idx, file_router_auth, false, guarded_configs);
+            for method in methods {
+                surface.routes.push(DiscoveredRoute {
+                    method,
+                    pattern: full_pattern.clone(),
+                    probe_path: probe_path.clone(),
+                    framework: "rust_axum",
+                    source: rel_path.to_string(),
+                    line: (idx + 1) as u32,
+                    has_param,
+                    has_auth_hint: auth,
+                    sibling_rbac_outlier: false,
+                });
+            }
+            continue;
+        }
+
+        // Actix / Rocket attributes
+        for (needle, method) in [
+            ("#[get(", "GET"),
+            ("#[post(", "POST"),
+            ("#[put(", "PUT"),
+            ("#[patch(", "PATCH"),
+            ("#[delete(", "DELETE"),
+        ] {
+            if trimmed.contains(needle)
+                && let Some(raw_path) = extract_quoted_path(trimmed)
+            {
+                let full_pattern = join_prefix(fn_prefix, &raw_path);
+                let (probe_path, has_param) = materialize_probe_path(&full_pattern, sample_id);
+                surface.routes.push(DiscoveredRoute {
+                    method: method.to_string(),
+                    pattern: full_pattern,
+                    probe_path,
+                    framework: "rust_attr",
+                    source: rel_path.to_string(),
+                    line: (idx + 1) as u32,
+                    has_param,
+                    has_auth_hint: detect_auth_hint_ex(lines, idx, file_router_auth, false, guarded_configs),
+                    sibling_rbac_outlier: false,
+                });
+                break;
+            }
+        }
+
+        // Raw Rust loopback HTTP path matchers
+        if (trimmed.contains("strip_prefix(\"/")
+            || trimmed.contains("starts_with(\"/")
+            || trimmed.contains("path == \"/"))
+            && let Some(raw_path) = extract_quoted_path(trimmed)
+        {
+            let normalized_pattern = if raw_path.ends_with('/') && raw_path.len() > 1 {
+                format!("{raw_path}:id")
+            } else {
+                raw_path
+            };
+            let (probe_path, has_param) = materialize_probe_path(&normalized_pattern, sample_id);
+            surface.routes.push(DiscoveredRoute {
+                method: "GET".to_string(),
+                pattern: normalized_pattern,
+                probe_path,
+                framework: "rust_http",
+                source: rel_path.to_string(),
+                line: (idx + 1) as u32,
+                has_param,
+                has_auth_hint: detect_auth_hint_ex(lines, idx, file_router_auth, false, guarded_configs),
+                sibling_rbac_outlier: false,
+            });
+        }
+    }
+}
+
+fn inspect_trpc_file(
+    rel_path: &str,
+    content: &str,
+    lines: &[&str],
+    surface: &mut RepoSurface,
+) {
+    if !(content.contains("createTRPCRouter(")
+        || content.contains("protectedProcedure")
+        || content.contains("publicProcedure")
+        || content.contains("protectedProjectProcedure"))
+    {
+        return;
+    }
+    let router_name = Path::new(rel_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("router");
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") || !trimmed.contains(':') {
+            continue;
+        }
+        let Some((lhs, rhs)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let proc_name = lhs.trim();
+        if proc_name.is_empty()
+            || !proc_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        // Walk lines for this procedure only until the next procedure declaration or closing `})`
+        let mut proc_lines = vec![rhs];
+        for next in lines.iter().skip(idx + 1).take(12) {
+            let nt = next.trim();
+            if nt.starts_with("})") || nt == "}" {
+                break;
+            }
+            if let Some((nlhs, nrhs)) = nt.split_once(':') {
+                let nkey = nlhs.trim();
+                if !nkey.is_empty()
+                    && nkey.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && nrhs.contains("Procedure")
+                {
+                    break;
+                }
+            }
+            proc_lines.push(nt);
+        }
+        let window = proc_lines.join(" ");
+        let has_proc = rhs.contains("Procedure") || window.contains("Procedure");
+        if !has_proc {
+            continue;
+        }
+        let method = if window.contains(".mutation(") {
+            "MUTATION"
+        } else if window.contains(".query(") {
+            "QUERY"
+        } else {
+            continue;
+        };
+        let lower_rhs = window.to_ascii_lowercase();
+        let has_auth = !lower_rhs.contains("publicprocedure")
+            && (lower_rhs.contains("protected")
+                || lower_rhs.contains("authed")
+                || lower_rhs.contains("admin"));
+        let pattern = format!("trpc:{router_name}.{proc_name}");
+        let (probe_path, has_param) = materialize_probe_path(&pattern, "2002");
+        surface.routes.push(DiscoveredRoute {
+            method: method.to_string(),
+            pattern,
+            probe_path,
+            framework: "trpc",
+            source: rel_path.to_string(),
+            line: (idx + 1) as u32,
+            has_param,
+            has_auth_hint: has_auth,
+            sibling_rbac_outlier: false,
+        });
+    }
+}
+
 fn inspect_file(
     rel_path: &str,
     content: &str,
     sample_id: &str,
     composed_prefix: Option<&str>,
+    ts_enums: &BTreeMap<String, String>,
     surface: &mut RepoSurface,
     admin_guarded_routes: &mut BTreeSet<(String, u32)>,
 ) {
@@ -1073,6 +1734,23 @@ fn inspect_file(
 
     inspect_sink_leads(rel_path, content, &lines, surface);
     extract_mcp_tools(rel_path, &lines, &mut surface.mcp_tools);
+
+    if rel_path.ends_with(".go") {
+        inspect_go_file(rel_path, &lines, sample_id, file_router_auth, &guarded_configs, surface);
+        return;
+    }
+    if rel_path.ends_with(".rs") {
+        inspect_rust_file(
+            rel_path,
+            content,
+            &lines,
+            sample_id,
+            file_router_auth,
+            &guarded_configs,
+            surface,
+        );
+        return;
+    }
 
     // 1. Next.js App & Pages Router
     if let Some(kind) = nextjs_route_from_rel(rel_path) {
@@ -1119,8 +1797,10 @@ fn inspect_file(
         return;
     }
 
-    // 2. NestJS Controllers & GraphQL Resolvers (TypeScript)
-    if rel_path.ends_with(".ts") {
+    // 2. TypeScript: tRPC + NestJS Controllers & GraphQL Resolvers
+    if rel_path.ends_with(".ts") || rel_path.ends_with(".tsx") {
+        inspect_trpc_file(rel_path, content, &lines, surface);
+
         let is_nest_ctrl = content.contains("@Controller(") || rel_path.ends_with(".controller.ts");
         let is_nest_gql = content.contains("@Query(")
             || content.contains("@Mutation(")
@@ -1132,8 +1812,7 @@ fn inspect_file(
             for (idx, line) in lines.iter().enumerate() {
                 let trimmed = line.trim();
                 if trimmed.starts_with("@Controller(") {
-                    ctrl_prefix = extract_nestjs_decorator_arg(trimmed, "@Controller(");
-                    // Check class-level guards within 6 lines of @Controller
+                    ctrl_prefix = extract_nestjs_decorator_arg(trimmed, "@Controller(", ts_enums);
                     let s = idx.saturating_sub(4);
                     let e = (idx + 6).min(lines.len());
                     let cls_hdr = lines[s..e].join(" ").to_ascii_lowercase();
@@ -1165,7 +1844,7 @@ fn inspect_file(
                         ("@All(", "ALL"),
                     ] {
                         if trimmed.starts_with(dec)
-                            && let Some(raw_path) = extract_nestjs_decorator_arg(trimmed, dec)
+                            && let Some(raw_path) = extract_nestjs_decorator_arg(trimmed, dec, ts_enums)
                         {
                             let base_pref = ctrl_prefix
                                 .as_deref()
@@ -1207,7 +1886,6 @@ fn inspect_file(
                         ("@Subscription(", "SUBSCRIPTION"),
                     ] {
                         if trimmed.starts_with(dec) {
-                            // Find the TypeScript method name within the next 10 lines
                             let mut op_name = format!("line_{}", idx + 1);
                             for next in lines.iter().skip(idx + 1).take(12) {
                                 let nt = next.trim();
@@ -1329,7 +2007,6 @@ fn inspect_file(
                 continue;
             }
 
-            // FastAPI explicit method decorators
             let mut matched_fastapi = false;
             for (needle, method) in [
                 ("@app.get(", "GET"),
@@ -1371,7 +2048,6 @@ fn inspect_file(
                 continue;
             }
 
-            // Flask / flask-restx `.route(...)` decorator
             if trimmed.starts_with('@') && trimmed.contains(".route(") {
                 let dec_window = lines[idx..(idx + 4).min(lines.len())].join(" ");
                 let Some(raw_path) = extract_quoted_path(&dec_window) else {
@@ -1380,8 +2056,8 @@ fn inspect_file(
                 let full_pattern = join_prefix(effective_prefix.as_deref(), &raw_path);
                 let (probe_path, has_param) = materialize_probe_path(&full_pattern, sample_id);
 
-                // Check if this decorator attaches to a flask-restx Resource class or a function
                 let mut target_class: Option<String> = None;
+                let mut base_class_guarded = false;
                 for next in lines.iter().skip(idx + 1).take(12) {
                     let nt = next.trim();
                     if nt.starts_with("class ") {
@@ -1390,6 +2066,18 @@ fn inspect_file(
                             .next()
                             .unwrap_or("")
                             .trim();
+                        if let Some((_, after_paren)) = nt.split_once('(') {
+                            let bases = after_paren.to_ascii_lowercase();
+                            if bases.contains("webapiresource")
+                                || bases.contains("installedappresource")
+                                || bases.contains("datasetapiresource")
+                                || bases.contains("serviceapiresource")
+                                || bases.contains("consoleresource")
+                                || bases.contains("protectedresource")
+                            {
+                                base_class_guarded = true;
+                            }
+                        }
                         if !cname.is_empty() {
                             target_class = Some(cname.to_string());
                         }
@@ -1404,12 +2092,15 @@ fn inspect_file(
                     && let Some(meth_list) = class_methods.get(&cname)
                     && !meth_list.is_empty()
                 {
+                    // Check class-level decorators & guarded base classes above `class` for auth/admission
+                    let class_auth = base_class_guarded
+                        || detect_auth_hint_ex(&lines, idx, file_router_auth, false, &guarded_configs);
                     for (meth, meth_line) in meth_list {
                         let auth = detect_auth_hint_ex(
                             &lines,
                             *meth_line,
                             file_router_auth,
-                            false,
+                            class_auth,
                             &guarded_configs,
                         );
                         if has_admin_guard_hint(&lines, *meth_line, &guarded_configs) {
@@ -1456,7 +2147,6 @@ fn inspect_file(
                 continue;
             }
 
-            // flask-restx `api.add_resource(MyResource, "/path")`
             if trimmed.contains(".add_resource(")
                 && let Some(pos) = trimmed.find(".add_resource(")
             {
@@ -1514,10 +2204,40 @@ fn inspect_file(
         return;
     }
 
-    // 5. Generic Express / Hono / Fastify / Go / Rust routes (supporting multiline calls like `app.get(\n  '/...'`)
+    // 5. Generic Express / Hono / Fastify (including `server.route({ method, url, onRequest })` object literals!)
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.starts_with("//") || trimmed.starts_with('*') {
+            continue;
+        }
+
+        // Fastify object-form `server.route({ method, url, onRequest, handler })`
+        if (trimmed.contains("server.route({")
+            || trimmed.contains("fastify.route({")
+            || trimmed.contains("app.route({")
+            || trimmed.contains("instance.route({"))
+            && let Some((methods, raw_url, route_line)) = parse_fastify_object_route(&lines, idx)
+        {
+            let resolved_url = resolve_ts_template_expr(&raw_url, ts_enums);
+            let full_pattern = join_prefix(effective_prefix.as_deref(), &resolved_url);
+            let (probe_path, has_param) = materialize_probe_path(&full_pattern, sample_id);
+            let auth = detect_auth_hint_ex(&lines, idx, file_router_auth, false, &guarded_configs);
+            if has_admin_guard_hint(&lines, idx, &guarded_configs) {
+                admin_guarded_routes.insert((rel_path.to_string(), route_line as u32));
+            }
+            for method in methods {
+                surface.routes.push(DiscoveredRoute {
+                    method,
+                    pattern: full_pattern.clone(),
+                    probe_path: probe_path.clone(),
+                    framework: "fastify",
+                    source: rel_path.to_string(),
+                    line: route_line as u32,
+                    has_param,
+                    has_auth_hint: auth,
+                    sibling_rbac_outlier: false,
+                });
+            }
             continue;
         }
 
@@ -1528,30 +2248,18 @@ fn inspect_file(
             (".patch(", "PATCH", "http_router"),
             (".delete(", "DELETE", "http_router"),
             (".all(", "ALL", "http_router"),
-            ("#[get(", "GET", "rust_attr"),
-            ("#[post(", "POST", "rust_attr"),
-            ("#[put(", "PUT", "rust_attr"),
-            ("#[delete(", "DELETE", "rust_attr"),
-            (".route(", "GET", "axum_router"),
-            ("HandleFunc(", "GET", "go_http"),
         ] {
             if let Some(pos) = trimmed.find(needle) {
-                // Avoid matching Map.get(...) or headers.get(...) unless receiver looks like a router/app/fastify
-                if framework == "http_router" {
-                    let recv = trimmed[..pos].trim_end();
-                    let lower_recv = recv.to_ascii_lowercase();
-                    let looks_like_router = lower_recv.ends_with("app")
-                        || lower_recv.ends_with("router")
-                        || lower_recv.ends_with("fastify")
-                        || lower_recv.ends_with("server")
-                        || lower_recv.ends_with("instance")
-                        || lower_recv.ends_with("api")
-                        || lower_recv.ends_with("r")
-                        || lower_recv.ends_with("e")
-                        || lower_recv.ends_with("hono");
-                    if !looks_like_router {
-                        continue;
-                    }
+                let recv = trimmed[..pos].trim_end();
+                let lower_recv = recv.to_ascii_lowercase();
+                let looks_like_router = lower_recv.ends_with("app")
+                    || lower_recv.ends_with("router")
+                    || lower_recv.ends_with("fastify")
+                    || lower_recv.ends_with("server")
+                    || lower_recv.ends_with("instance")
+                    || lower_recv.ends_with("hono");
+                if !looks_like_router {
+                    continue;
                 }
 
                 let call_window = if trimmed[pos + needle.len()..].trim().is_empty() {
@@ -1560,7 +2268,8 @@ fn inspect_file(
                     trimmed[pos..].to_string()
                 };
                 if let Some(raw_path) = extract_quoted_path(&call_window) {
-                    let full_pattern = join_prefix(effective_prefix.as_deref(), &raw_path);
+                    let resolved = resolve_ts_template_expr(&raw_path, ts_enums);
+                    let full_pattern = join_prefix(effective_prefix.as_deref(), &resolved);
                     let (probe_path, has_param) = materialize_probe_path(&full_pattern, sample_id);
                     let auth = detect_auth_hint_ex(&lines, idx, file_router_auth, false, &guarded_configs);
                     if has_admin_guard_hint(&lines, idx, &guarded_configs) {
@@ -1580,32 +2289,6 @@ fn inspect_file(
                     break;
                 }
             }
-        }
-
-        // Rust raw HTTP path matchers
-        if rel_path.ends_with(".rs")
-            && (trimmed.contains("strip_prefix(\"/")
-                || trimmed.contains("starts_with(\"/")
-                || trimmed.contains("path == \"/"))
-            && let Some(raw_path) = extract_quoted_path(trimmed)
-        {
-            let normalized_pattern = if raw_path.ends_with('/') && raw_path.len() > 1 {
-                format!("{raw_path}:id")
-            } else {
-                raw_path
-            };
-            let (probe_path, has_param) = materialize_probe_path(&normalized_pattern, sample_id);
-            surface.routes.push(DiscoveredRoute {
-                method: "GET".to_string(),
-                pattern: normalized_pattern,
-                probe_path,
-                framework: "rust_http",
-                source: rel_path.to_string(),
-                line: (idx + 1) as u32,
-                has_param,
-                has_auth_hint: detect_auth_hint_ex(&lines, idx, file_router_auth, false, &guarded_configs),
-                sibling_rbac_outlier: false,
-            });
         }
     }
 }
@@ -1627,7 +2310,13 @@ pub fn discover_surface_with_limit(
     let canonical_root = root.canonicalize().context("Cannot resolve repository root")?;
     let mut files = Vec::new();
     let mut skipped_by_cap = 0usize;
-    collect_repo_files(&canonical_root, &canonical_root, max_files, &mut files, &mut skipped_by_cap)?;
+    collect_repo_files(
+        &canonical_root,
+        &canonical_root,
+        max_files,
+        &mut files,
+        &mut skipped_by_cap,
+    )?;
 
     let mut file_contents: Vec<(String, String)> = Vec::with_capacity(files.len());
     for path in &files {
@@ -1640,7 +2329,8 @@ pub fn discover_surface_with_limit(
         }
     }
 
-    // Pass 1: cross-file mount-prefix composition (Fastify/Express/Django)
+    // Pass 0 & 1: TS enum resolver + cross-file mount-prefix compiler (Fastify, Flask blueprints, Django include DAG)
+    let ts_enums = build_ts_enum_map(&file_contents);
     let mount_prefixes = build_mount_prefix_map(&file_contents);
 
     let mut surface = RepoSurface {
@@ -1664,12 +2354,12 @@ pub fn discover_surface_with_limit(
             content,
             sample_id,
             composed_prefix,
+            &ts_enums,
             &mut surface,
             &mut admin_guarded_routes,
         );
     }
 
-    // Deduplicate routes by (method, pattern, source) so distinct files sharing a local path never drop each other
     let mut seen = BTreeSet::new();
     surface.routes.retain(|route| {
         seen.insert((
@@ -1679,13 +2369,73 @@ pub fn discover_surface_with_limit(
         ))
     });
 
-    // Sibling-route RBAC parity diffing:
-    // 1. Flag unguarded non-public routes inside files where sibling routes enforce auth/RBAC.
-    // 2. Flag routes under an admin prefix (e.g. /admin/...) that lack admin guard when a sibling under the same prefix has an admin guard.
+    // High-precision guard-semantics sibling RBAC outlier detection
+    let mut explicit_public_configs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut file_map: BTreeMap<&str, &str> = BTreeMap::new();
+    for (rel_str, content) in &file_contents {
+        file_map.insert(rel_str.as_str(), content.as_str());
+        let mut pub_idents = BTreeSet::new();
+        let f_lines: Vec<&str> = content.lines().collect();
+        for (i, l) in f_lines.iter().enumerate() {
+            let t = l.trim();
+            let after_const = t
+                .strip_prefix("export const ")
+                .or_else(|| t.strip_prefix("const "));
+            if let Some(rest) = after_const
+                && let Some((lhs, _)) = rest.split_once('=')
+            {
+                let name = lhs.split(':').next().unwrap_or("").trim();
+                if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    let block = f_lines[i..(i + 12).min(f_lines.len())]
+                        .join(" ")
+                        .to_ascii_lowercase();
+                    if block.contains("securityaccess.public(")
+                        || block.contains("securityaccess.publicplatform(")
+                    {
+                        pub_idents.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        if !pub_idents.is_empty() {
+            explicit_public_configs.insert(rel_str.clone(), pub_idents);
+        }
+    }
+
+    let is_explicitly_public_annotated = |route: &DiscoveredRoute| -> bool {
+        let Some(&content) = file_map.get(route.source.as_str()) else {
+            return false;
+        };
+        let f_lines: Vec<&str> = content.lines().collect();
+        let idx = (route.line as usize).saturating_sub(1);
+        if idx >= f_lines.len() {
+            return false;
+        }
+        let win = extract_handler_window(&f_lines, idx);
+        let lower = win.to_ascii_lowercase();
+        if lower.contains("securityaccess.public(")
+            || lower.contains("securityaccess.publicplatform(")
+            || lower.contains("publicendpointguard")
+            || lower.contains("allowany")
+            || lower.contains("@public()")
+            || (route.framework != "trpc" && lower.contains("publicprocedure"))
+        {
+            return true;
+        }
+        if let Some(pub_idents) = explicit_public_configs.get(&route.source) {
+            for ident in pub_idents {
+                if win.contains(ident) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
     let mut file_auth_stats: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    let mut prefix_admin_stats: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut prefix_admin_stats: BTreeMap<String, usize> = BTreeMap::new();
     for route in &surface.routes {
-        if is_public_control_path(&route.pattern) {
+        if is_public_or_exempt_from_sibling_outlier(&route.pattern) {
             continue;
         }
         let entry = file_auth_stats.entry(route.source.clone()).or_insert((0, 0));
@@ -1693,17 +2443,19 @@ pub fn discover_surface_with_limit(
         if route.has_auth_hint {
             entry.1 += 1;
         }
-        if let Some(first_seg) = route.pattern.split('/').find(|s| !s.is_empty())
-            && admin_guarded_routes.contains(&(route.source.clone(), route.line))
-        {
-            *prefix_admin_stats
-                .entry((route.source.clone(), first_seg.to_string()))
-                .or_insert(0) += 1;
+        let is_admin_scope = route
+            .pattern
+            .split('/')
+            .any(|s| s.eq_ignore_ascii_case("admin"));
+        if is_admin_scope && admin_guarded_routes.contains(&(route.source.clone(), route.line)) {
+            *prefix_admin_stats.entry(route.source.clone()).or_insert(0) += 1;
         }
     }
 
     for route in &mut surface.routes {
-        if is_public_control_path(&route.pattern) {
+        if is_public_or_exempt_from_sibling_outlier(&route.pattern)
+            || is_explicitly_public_annotated(route)
+        {
             continue;
         }
         if let Some(&(total, guarded)) = file_auth_stats.get(&route.source)
@@ -1713,19 +2465,18 @@ pub fn discover_surface_with_limit(
         {
             route.sibling_rbac_outlier = true;
         }
-        if let Some(first_seg) = route.pattern.split('/').find(|s| !s.is_empty())
-            && prefix_admin_stats
-                .get(&(route.source.clone(), first_seg.to_string()))
-                .copied()
-                .unwrap_or(0)
-                >= 1
+        let is_admin_scope = route
+            .pattern
+            .split('/')
+            .any(|s| s.eq_ignore_ascii_case("admin"));
+        if is_admin_scope
+            && prefix_admin_stats.get(&route.source).copied().unwrap_or(0) >= 1
             && !admin_guarded_routes.contains(&(route.source.clone(), route.line))
         {
             route.sibling_rbac_outlier = true;
         }
     }
 
-    // Rank sibling RBAC outliers first, then parameterized / unguarded routes for BOLA testing.
     surface.routes.sort_by_key(|route| {
         (
             !route.sibling_rbac_outlier,
@@ -1800,10 +2551,6 @@ mod tests {
             temp_root.join("tests/fake.test.ts"),
             "app.get('/should-not-appear', () => {});\n",
         )?;
-        fs::write(
-            temp_root.join("api/unit.spec.ts"),
-            "app.post('/spec-should-not-appear', () => {});\n",
-        )?;
 
         let surface = discover_surface(&temp_root, "2002", None)?;
         let patterns: Vec<(&str, &str, bool)> = surface
@@ -1821,47 +2568,50 @@ mod tests {
     }
 
     #[test]
-    fn discovers_nestjs_graphql_django_and_flask_methods_and_params() -> Result<()> {
-        let temp_root = std::env::temp_dir().join(format!("august-disc-multi-{}", std::process::id()));
+    fn discovers_go_axum_trpc_fastify_object_and_flask_blueprint_prefixes() -> Result<()> {
+        let temp_root = std::env::temp_dir().join(format!("august-disc-v05-{}", std::process::id()));
         if temp_root.exists() {
             fs::remove_dir_all(&temp_root)?;
         }
-        fs::create_dir_all(temp_root.join("nest"))?;
-        fs::create_dir_all(temp_root.join("django_app"))?;
-        fs::create_dir_all(temp_root.join("flask_app"))?;
+        fs::create_dir_all(temp_root.join("go_app"))?;
+        fs::create_dir_all(temp_root.join("rust_app"))?;
+        fs::create_dir_all(temp_root.join("trpc_app"))?;
+        fs::create_dir_all(temp_root.join("fastify_obj"))?;
+        fs::create_dir_all(temp_root.join("flask_pkg/console"))?;
 
         fs::write(
-            temp_root.join("nest/items.controller.ts"),
-            "@Controller('items')\n@UseGuards(WorkspaceAuthGuard)\nexport class ItemsController {\n  @Get()\n  list() {}\n  @Post(':id/claim')\n  claim() {}\n}\n",
+            temp_root.join("go_app/main.go"),
+            "func main() {\n  api := r.Group(\"/api/v1\")\n  api.GET(\"/users/:id\", getUser)\n  api.PATCH(\"/admin/settings\", patchSettings)\n  c.Route(\"/chi/v1\", func(cr chi.Router) {\n    cr.Post(\"/projects/{projectID}/issues\", createIssue)\n  })\n}\n",
         )?;
         fs::write(
-            temp_root.join("nest/items.resolver.ts"),
-            "@Resolver()\n@UseGuards(WorkspaceAuthGuard)\nexport class ItemsResolver {\n  @Mutation(() => Boolean)\n  async deleteItem() { return true; }\n}\n",
+            temp_root.join("rust_app/main.rs"),
+            "fn users_router() -> Router {\n  Router::new().route(\"/users/:id\", get(get_user).post(post_user))\n}\nfn app() -> Router {\n  Router::new().nest(\"/api/v1\", users_router())\n}\n",
         )?;
         fs::write(
-            temp_root.join("django_app/urls.py"),
-            "urlpatterns = [\n  path('workspaces/<str:slug>/intakes/<uuid:intake_id>/', IntakeViewSet.as_view({'get': 'list', 'post': 'create'})),\n]\n",
+            temp_root.join("trpc_app/project.ts"),
+            "export const projectRouter = createTRPCRouter({\n  byId: protectedProcedure.query(() => ({})),\n  update: protectedProcedure.mutation(() => ({})),\n  publicCatalog: publicProcedure.query(() => []),\n})\n",
         )?;
         fs::write(
-            temp_root.join("flask_app/app.py"),
-            "@app.route('/health')\ndef health():\n  return {'ok': True}\n\n@app.route('/preview', methods=['POST'])\ndef preview():\n  return {}\n\n@app.route('/users/<user_id>/documents/<doc_id>')\ndef get_doc(user_id, doc_id):\n  return {}\n\n@app.route('/admin/users')\ndef admin_list():\n  require_admin()\n  return {}\n\n@app.route('/admin/users/<user_id>')\ndef admin_detail(user_id):\n  require_auth()\n  return {}\n",
+            temp_root.join("fastify_obj/secrets.ts"),
+            "server.route({\n  method: \"POST\",\n  url: \"/secrets/raw\",\n  onRequest: verifyAuth([AuthMode.JWT]),\n  handler: async () => {}\n});\n",
+        )?;
+        fs::write(
+            temp_root.join("flask_pkg/console/__init__.py"),
+            "bp = Blueprint('console', __name__, url_prefix='/console/api')\n",
+        )?;
+        fs::write(
+            temp_root.join("flask_pkg/console/apps.py"),
+            "@console_ns.route('/apps')\nclass AppListApi(Resource):\n    @service_api_account_admission\n    def get(self):\n        return {}\n",
         )?;
 
         let surface = discover_surface(&temp_root, "2002", None)?;
-        assert!(surface.routes.iter().any(|r| r.framework == "nestjs_http" && r.method == "GET" && r.pattern == "/items"));
-        assert!(surface.routes.iter().any(|r| r.framework == "nestjs_http" && r.method == "POST" && r.pattern == "/items/:id/claim" && r.has_param));
-        assert!(surface.routes.iter().any(|r| r.framework == "nestjs_graphql" && r.method == "MUTATION" && r.pattern == "graphql:deleteItem"));
-        assert!(surface.routes.iter().any(|r| r.framework == "django_drf" && r.method == "GET" && r.pattern == "/workspaces/<str:slug>/intakes/<uuid:intake_id>" && r.has_param && r.probe_path == "/workspaces/2002/intakes/2002"));
-        assert!(surface.routes.iter().any(|r| r.framework == "django_drf" && r.method == "POST" && r.pattern == "/workspaces/<str:slug>/intakes/<uuid:intake_id>"));
-        assert!(surface.routes.iter().any(|r| r.framework == "flask" && r.method == "POST" && r.pattern == "/preview"));
-        let doc = surface.routes.iter().find(|r| r.pattern == "/users/<user_id>/documents/<doc_id>").expect("flask doc route");
-        assert!(doc.has_param);
-        assert_eq!(doc.probe_path, "/users/2002/documents/2002");
-        let health = surface.routes.iter().find(|r| r.pattern == "/health").expect("health route");
-        assert!(!health.has_auth_hint);
-        assert!(!health.sibling_rbac_outlier);
-        let admin_outlier = surface.routes.iter().find(|r| r.pattern == "/admin/users/<user_id>").expect("admin detail");
-        assert!(admin_outlier.sibling_rbac_outlier);
+        assert!(surface.routes.iter().any(|r| r.framework == "go_gin" && r.method == "GET" && r.pattern == "/api/v1/users/:id"));
+        assert!(surface.routes.iter().any(|r| r.framework == "go_chi" && r.method == "POST" && r.pattern == "/chi/v1/projects/{projectID}/issues"));
+        assert!(surface.routes.iter().any(|r| r.framework == "rust_axum" && r.method == "POST" && r.pattern == "/api/v1/users/:id"));
+        assert!(surface.routes.iter().any(|r| r.framework == "trpc" && r.method == "MUTATION" && r.pattern == "trpc:project.update" && r.has_auth_hint));
+        assert!(surface.routes.iter().any(|r| r.framework == "trpc" && r.method == "QUERY" && r.pattern == "trpc:project.publicCatalog" && !r.has_auth_hint));
+        assert!(surface.routes.iter().any(|r| r.framework == "fastify" && r.method == "POST" && r.pattern == "/secrets/raw" && r.has_auth_hint));
+        assert!(surface.routes.iter().any(|r| r.framework == "flask_restx" && r.method == "GET" && r.pattern == "/console/api/apps" && r.has_auth_hint));
 
         fs::remove_dir_all(&temp_root)?;
         Ok(())
@@ -1884,7 +2634,6 @@ mod tests {
             temp_root.join("api/cors.ts"),
             "if (origin.startsWith('http://127.0.0.1')) { allow = true; }\n",
         )?;
-        // Non-CORS SSRF check should NOT trigger [cors-prefix-bypass]
         fs::write(
             temp_root.join("api/ssrf.py"),
             "if not url.startswith('http://127.0.0.1'):\n    return 400\n",

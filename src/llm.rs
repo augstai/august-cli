@@ -346,6 +346,7 @@ mod tests {
             default_model: None,
             verified: true,
             updated_at: "test".to_string(),
+            profiles: Default::default(),
         };
         assert_eq!(resolve_model_for_provider(&openai, "august-cybercart-pro"), "gpt-4o");
         assert_eq!(resolve_model_for_provider(&openai, "august-cybercart-flash"), "gpt-4o-mini");
@@ -358,6 +359,7 @@ mod tests {
             default_model: Some("claude-opus-4-1".to_string()),
             verified: true,
             updated_at: "test".to_string(),
+            profiles: Default::default(),
         };
         assert_eq!(resolve_model_for_provider(&anthropic, "august-cybercart-pro"), "claude-opus-4-1");
     }

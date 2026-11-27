@@ -276,10 +276,19 @@ enum SandboxCommands {
 
 #[derive(Subcommand)]
 enum SessionCommands {
-    #[command(about = "Show exploration DAG, discovered assets, permission matrix, findings, and pending approvals")]
+    #[command(about = "Show exploration DAG, discovered assets, hypotheses, permission matrix, findings, and pending approvals")]
     Status {
         #[arg(long, help = "Specific session ID (defaults to latest session)")]
         session: Option<String>,
+    },
+
+    #[command(about = "Inspect the persistent hypothesis state machine (OPEN -> TESTING -> VERIFIED/REFUTED/PIVOT)")]
+    Hypotheses {
+        #[arg(long, help = "Specific session ID (defaults to latest session)")]
+        session: Option<String>,
+
+        #[arg(long, help = "Filter by state (OPEN, TESTING, VERIFIED, REFUTED, PIVOT)")]
+        state: Option<String>,
     },
 
     #[command(about = "Search captured HTTP traffic or inspect a specific tx_id wire transcript")]
@@ -1451,9 +1460,11 @@ fn run() -> Result<ExitCode> {
                         _ => style.muted(probe.verdict),
                     };
                     println!(
-                        "     · {:<24} {} (Actor A: {:?}, Owner: {:?}) {}:{}",
+                        "     · {:<6} {:<26} {} [{}] (Actor A: {:?}, Owner: {:?}) {}:{}",
+                        probe.method,
                         probe.path,
                         probe_tag,
+                        probe.oracle,
                         probe.cross_user_status,
                         probe.owner_status,
                         probe.source,
@@ -2174,6 +2185,7 @@ fn run() -> Result<ExitCode> {
                     let sid = resolve_sid(session)?;
                     let nodes = db.list_nodes(&sid)?;
                     let assets = db.list_assets(&sid)?;
+                    let hypotheses = db.list_hypotheses(&sid, None)?;
                     let findings = db.list_findings(&sid)?;
                     let traffic_count = db.traffic_count(&sid)?;
                     let approvals = db.list_approvals(&sid)?;
@@ -2188,6 +2200,7 @@ fn run() -> Result<ExitCode> {
                                 "session_id": sid,
                                 "nodes": nodes,
                                 "assets": assets,
+                                "hypotheses": hypotheses,
                                 "findings": findings,
                                 "traffic_count": traffic_count,
                                 "perm_matrix": perm_entries,
@@ -2198,11 +2211,14 @@ fn run() -> Result<ExitCode> {
                         );
                     } else {
                         let pending_approvals = approvals.iter().filter(|a| a.status == "pending").count();
+                        let verified_hyps = hypotheses.iter().filter(|h| h.state == "VERIFIED").count();
                         println!("\n   {} Session {}", style.ok("[SESSION]"), style.bright(&sid));
                         println!(
-                            "   Totals        {} DAG node(s) · {} asset(s) · {} HTTP probe(s) · {} finding(s) · {} pending approval(s)",
+                            "   Totals        {} DAG node(s) · {} asset(s) · {} hypothesis(es) ({} verified) · {} HTTP probe(s) · {} finding(s) · {} pending approval(s)",
                             nodes.len(),
                             assets.len(),
+                            hypotheses.len(),
+                            verified_hyps,
                             traffic_count,
                             findings.len(),
                             pending_approvals
@@ -2227,6 +2243,43 @@ fn run() -> Result<ExitCode> {
                                     a.id, a.worker_id, a.tool, a.summary, a.id, a.id
                                 );
                             }
+                        }
+                        println!();
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+
+                SessionCommands::Hypotheses { session, state } => {
+                    let sid = resolve_sid(session)?;
+                    let rows = db.list_hypotheses(&sid, state.as_deref())?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "session_id": sid,
+                                "count": rows.len(),
+                                "hypotheses": rows,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "\n   {} {} hypothesis(es) in {}:\n",
+                            style.ok("[HYPOTHESES]"),
+                            rows.len(),
+                            style.bright(&sid)
+                        );
+                        for h in &rows {
+                            let badge = match h.state.as_str() {
+                                "VERIFIED" => style.danger("VERIFIED"),
+                                "REFUTED" => style.ok("REFUTED"),
+                                "TESTING" => style.copper("TESTING"),
+                                "PIVOT" => style.warn("PIVOT"),
+                                _ => style.muted("OPEN"),
+                            };
+                            println!(
+                                "     · {:<16} {:<10} conf={:.2} [{}] {} (txs={:?})",
+                                h.id, h.category, h.confidence, badge, h.asset_key, h.evidence_tx_ids
+                            );
                         }
                         println!();
                     }

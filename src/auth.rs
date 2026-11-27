@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write as _,
     path::{Path, PathBuf},
@@ -107,6 +108,18 @@ fn default_true() -> bool {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredProviderProfile {
+    pub provider: LlmProvider,
+    pub api_key: String,
+    pub api_base: String,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default = "default_true")]
+    pub verified: bool,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Credentials {
     #[serde(default)]
     pub provider: LlmProvider,
@@ -117,6 +130,8 @@ pub struct Credentials {
     #[serde(default = "default_true")]
     pub verified: bool,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, StoredProviderProfile>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -218,16 +233,53 @@ pub fn save_credentials_ex(
             .context("Cannot set 0700 permissions on config directory")?;
     }
 
+    let target_path = config_dir.join("credentials.json");
+    let mut existing_profiles: BTreeMap<String, StoredProviderProfile> = if target_path.is_file() {
+        fs::read(&target_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Credentials>(&bytes).ok())
+            .map(|mut prev| {
+                let prev_name = prev.provider.as_str().to_string();
+                prev.profiles
+                    .entry(prev_name)
+                    .or_insert(StoredProviderProfile {
+                        provider: prev.provider,
+                        api_key: prev.api_key,
+                        api_base: prev.api_base,
+                        default_model: prev.default_model,
+                        verified: prev.verified,
+                        updated_at: prev.updated_at,
+                    });
+                prev.profiles
+            })
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+
+    let now_ts = chrono::Utc::now().to_rfc3339();
+    existing_profiles.insert(
+        provider.as_str().to_string(),
+        StoredProviderProfile {
+            provider,
+            api_key: validated_key.clone(),
+            api_base: validated_base.clone(),
+            default_model: default_model.clone(),
+            verified,
+            updated_at: now_ts.clone(),
+        },
+    );
+
     let payload = Credentials {
         provider,
         api_key: validated_key,
         api_base: validated_base,
         default_model,
         verified,
-        updated_at: chrono::Utc::now().to_rfc3339(),
+        updated_at: now_ts,
+        profiles: existing_profiles,
     };
     let serialized = serde_json::to_vec_pretty(&payload)?;
-    let target_path = config_dir.join("credentials.json");
     let temp_path = config_dir.join(format!("credentials.{}.tmp", std::process::id()));
 
     {
@@ -282,6 +334,7 @@ fn load_env_provider_creds(provider: LlmProvider) -> Result<Option<Credentials>>
                     default_model: None,
                     verified: true,
                     updated_at: "environment".to_string(),
+                    profiles: BTreeMap::new(),
                 }));
             }
         }
@@ -298,6 +351,7 @@ fn load_env_provider_creds(provider: LlmProvider) -> Result<Option<Credentials>>
                     default_model: None,
                     verified: true,
                     updated_at: "environment".to_string(),
+                    profiles: BTreeMap::new(),
                 }));
             }
         }
@@ -314,6 +368,7 @@ fn load_env_provider_creds(provider: LlmProvider) -> Result<Option<Credentials>>
                     default_model: None,
                     verified: true,
                     updated_at: "environment".to_string(),
+                    profiles: BTreeMap::new(),
                 }));
             }
         }
@@ -328,6 +383,7 @@ fn load_env_provider_creds(provider: LlmProvider) -> Result<Option<Credentials>>
                     default_model: None,
                     verified: true,
                     updated_at: "environment".to_string(),
+                    profiles: BTreeMap::new(),
                 }));
             }
         }
@@ -342,6 +398,7 @@ fn load_env_provider_creds(provider: LlmProvider) -> Result<Option<Credentials>>
                     default_model: None,
                     verified: true,
                     updated_at: "environment".to_string(),
+                    profiles: BTreeMap::new(),
                 }));
             }
         }
@@ -353,6 +410,7 @@ fn load_env_provider_creds(provider: LlmProvider) -> Result<Option<Credentials>>
                 default_model: None,
                 verified: true,
                 updated_at: "environment".to_string(),
+                profiles: BTreeMap::new(),
             }));
         }
     }
@@ -387,13 +445,34 @@ pub fn resolve_llm_credentials(
     provider_override: Option<LlmProvider>,
 ) -> Result<Option<Credentials>> {
     if let Some(prov) = provider_override {
-        if let Some(env_c) = load_env_provider_creds(prov)? {
+        if prov != LlmProvider::Ollama
+            && let Some(env_c) = load_env_provider_creds(prov)?
+        {
             return Ok(Some(env_c));
         }
-        if let Some(stored) = load_credentials(config_dir)?
-            && stored.provider == prov
+        if prov == LlmProvider::Ollama
+            && std::env::var("OLLAMA_HOST").is_ok_and(|v| !v.trim().is_empty())
         {
-            return Ok(Some(stored));
+            return load_env_provider_creds(LlmProvider::Ollama);
+        }
+        if let Some(stored) = load_credentials(config_dir)? {
+            if stored.provider == prov {
+                return Ok(Some(stored));
+            }
+            if let Some(prof) = stored.profiles.get(prov.as_str()) {
+                return Ok(Some(Credentials {
+                    provider: prof.provider,
+                    api_key: prof.api_key.clone(),
+                    api_base: prof.api_base.clone(),
+                    default_model: prof.default_model.clone(),
+                    verified: prof.verified,
+                    updated_at: prof.updated_at.clone(),
+                    profiles: stored.profiles.clone(),
+                }));
+            }
+        }
+        if prov == LlmProvider::Ollama {
+            return load_env_provider_creds(LlmProvider::Ollama);
         }
         bail!(
             "No credentials found for provider '{}'. Set {} or run 'august login --provider {}'.",
@@ -439,13 +518,37 @@ pub fn verify_provider_models(
     api_key: &str,
 ) -> Result<Vec<String>> {
     let clean_base = validate_api_base(api_base)?;
-    let endpoint = format!("{clean_base}/models");
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(12))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("Cannot initialize HTTPS client")?;
 
+    // For Ollama, check native `/api/tags` first (stripping `/v1` suffix), falling back to `/v1/models`
+    if provider == LlmProvider::Ollama {
+        let root_base = clean_base.strip_suffix("/v1").unwrap_or(&clean_base);
+        let tags_endpoint = format!("{root_base}/api/tags");
+        if let Ok(resp) = client.get(&tags_endpoint).send()
+            && resp.status().is_success()
+            && let Ok(body) = resp.json::<serde_json::Value>()
+        {
+            let mut tags = Vec::new();
+            if let Some(arr) = body.get("models").and_then(serde_json::Value::as_array) {
+                for item in arr {
+                    if let Some(name) = item
+                        .get("name")
+                        .or_else(|| item.get("model"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        tags.push(name.to_string());
+                    }
+                }
+            }
+            return Ok(tags);
+        }
+    }
+
+    let endpoint = format!("{clean_base}/models");
     let mut req = client.get(&endpoint);
     if provider == LlmProvider::Anthropic {
         req = req
@@ -702,6 +805,31 @@ mod tests {
         assert_eq!(loaded.key_type, "admin");
         remove_pending_auth(&dir).expect("remove pending auth");
         assert!(load_pending_auth(&dir).expect("load after remove").is_none());
+
+        // Multi-provider credential map preserves earlier logins instead of overwriting them
+        save_credentials_ex(
+            &dir,
+            LlmProvider::Anthropic,
+            "sk-ant-test-key-0123456789abcdef",
+            "https://api.anthropic.com/v1",
+            Some("claude-sonnet-4-20250514".to_string()),
+            false,
+        )
+        .expect("save anthropic");
+        save_credentials_ex(
+            &dir,
+            LlmProvider::Openai,
+            "sk-proj-test-key-0123456789abcdef",
+            "https://api.openai.com/v1",
+            Some("gpt-4o".to_string()),
+            false,
+        )
+        .expect("save openai");
+
+        let stored = load_credentials(&dir).expect("load creds").expect("creds exist");
+        assert_eq!(stored.provider, LlmProvider::Openai);
+        assert!(stored.profiles.contains_key("anthropic"));
+        assert!(stored.profiles.contains_key("openai"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

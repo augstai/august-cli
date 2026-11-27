@@ -546,6 +546,39 @@ fn seed_static_surface_assets(
             "static_discovery",
         )?;
     }
+
+    // Seed persistent OPEN hypotheses from SurfaceGraph routes & high-precision static sink leads
+    for lead in surface.sink_leads.iter().take(25) {
+        let category = lead
+            .strip_prefix('[')
+            .and_then(|s| s.split_once(']'))
+            .map(|(c, _)| c)
+            .unwrap_or("sink_lead");
+        let asset_key = lead
+            .split_once("] ")
+            .map(|(_, rest)| rest.split(" — ").next().unwrap_or(rest))
+            .unwrap_or(lead.as_str());
+        let _ = db.upsert_hypothesis(session_id, asset_key, category, lead, 0.85, None, None);
+    }
+    for route in surface.routes.iter().take(40) {
+        let lower = route.pattern.to_ascii_lowercase();
+        let (cat, conf) = if route.sibling_rbac_outlier {
+            ("sibling_rbac_outlier", 0.90)
+        } else if lower.contains("graphql") {
+            ("graphql_bola", 0.80)
+        } else if (lower.contains("oauth") || lower.contains("saml")) && lower.contains("callback") {
+            ("oauth_callback_csrf", 0.85)
+        } else if lower.contains("preview") || lower.contains("webhook") || lower.contains("proxy") {
+            ("ssrf", 0.78)
+        } else if route.has_param {
+            ("bola", 0.72)
+        } else {
+            continue;
+        };
+        let key = format!("{} {}", route.method.to_ascii_uppercase(), route.pattern);
+        let title = format!("Verify {cat} boundary on {key} ({}:{})", route.source, route.line);
+        let _ = db.upsert_hypothesis(session_id, &key, cat, &title, conf, None, None);
+    }
     Ok(())
 }
 
@@ -1291,6 +1324,48 @@ STRICT RULES:\n\
                     "sandbox_exec" => handle_sandbox_exec(ctx, &args),
                     "add_fact" => handle_add_fact(ctx, worker_id, intent.id, &args),
                     "add_hint" => handle_add_hint(ctx, worker_id, intent.id, &args),
+                    "list_hypotheses" => {
+                        let state = args.get("state").and_then(Value::as_str);
+                        match ctx.db.list_hypotheses(&ctx.session_id, state) {
+                            Ok(rows) => json!({ "ok": true, "hypotheses": rows }),
+                            Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
+                        }
+                    }
+                    "claim_hypothesis" => match ctx.db.claim_next_open_hypothesis(&ctx.session_id, worker_id) {
+                        Ok(row) => json!({ "ok": true, "claimed": row }),
+                        Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
+                    },
+                    "transition_hypothesis" => {
+                        let hid = args.get("id").and_then(Value::as_str).unwrap_or("");
+                        let state = args.get("state").and_then(Value::as_str).unwrap_or("");
+                        let reason = args.get("reason").and_then(Value::as_str);
+                        let txs: Vec<u64> = args
+                            .get("evidence_tx_ids")
+                            .and_then(Value::as_array)
+                            .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+                            .unwrap_or_default();
+                        match ctx.db.transition_hypothesis(hid, state, &txs, reason) {
+                            Ok(updated) => json!({ "ok": true, "hypothesis": updated }),
+                            Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
+                        }
+                    }
+                    "pivot_hypothesis" => {
+                        let parent_id = args.get("parent_id").and_then(Value::as_str).unwrap_or("");
+                        let asset_key = args.get("asset_key").and_then(Value::as_str).unwrap_or("");
+                        let category = args.get("category").and_then(Value::as_str).unwrap_or("bola");
+                        let title = args.get("title").and_then(Value::as_str).unwrap_or("");
+                        let reason = args.get("pivot_reason").and_then(Value::as_str).unwrap_or("");
+                        let conf = args.get("confidence").and_then(Value::as_f64).unwrap_or(0.75);
+                        let txs: Vec<u64> = args
+                            .get("evidence_tx_ids")
+                            .and_then(Value::as_array)
+                            .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+                            .unwrap_or_default();
+                        match ctx.db.pivot_hypothesis(parent_id, asset_key, category, title, reason, conf, &txs) {
+                            Ok(child) => json!({ "ok": true, "pivot": child }),
+                            Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
+                        }
+                    }
                     "record_finding" => handle_record_finding(ctx, worker_id, intent.id, &args),
                     "finish_intent" => {
                         final_summary = args
@@ -1530,6 +1605,10 @@ fn evaluate_guard_with_hitl(
         | "traffic_get"
         | "add_fact"
         | "add_hint"
+        | "list_hypotheses"
+        | "claim_hypothesis"
+        | "transition_hypothesis"
+        | "pivot_hypothesis"
         | "record_finding"
         | "finish_intent" => (GuardDecision::Allow, tool_name.to_string()),
         _ => (
@@ -2342,6 +2421,44 @@ fn handle_record_finding(
             &ev.note,
             i64::try_from(ord).unwrap_or(0),
         );
+    }
+
+    // Link confirmed finding back to the persistent hypothesis board (VERIFIED + real tx_ids)
+    let all_ev_txs: Vec<u64> = ordered_refs.iter().map(|r| r.tx_id).collect();
+    if let Some(explicit_hid) = args.get("hypothesis_id").and_then(Value::as_str)
+        && !explicit_hid.trim().is_empty()
+    {
+        let _ = ctx.db.transition_hypothesis(
+            explicit_hid.trim(),
+            "VERIFIED",
+            &all_ev_txs,
+            Some(summary),
+        );
+    } else if let Ok(hyps) = ctx.db.list_hypotheses(&ctx.session_id, None) {
+        let path_no_q = proof_rec.path.split('?').next().unwrap_or(&proof_rec.path);
+        if let Some(matched) = hyps.iter().find(|h| {
+            matches!(h.state.as_str(), "OPEN" | "TESTING")
+                && (h.asset_key.contains(path_no_q) || h.category == category)
+        }) {
+            let _ = ctx
+                .db
+                .transition_hypothesis(&matched.id, "VERIFIED", &all_ev_txs, Some(summary));
+        } else {
+            let asset_key = format!("{} {}", proof_rec.method, path_no_q);
+            if let Ok(hid) = ctx.db.upsert_hypothesis(
+                &ctx.session_id,
+                &asset_key,
+                &category,
+                title,
+                0.95,
+                None,
+                None,
+            ) {
+                let _ = ctx
+                    .db
+                    .transition_hypothesis(&hid, "VERIFIED", &all_ev_txs, Some(summary));
+            }
+        }
     }
 
     if let Ok(dag_node_id) = ctx.db.add_node(
@@ -3350,6 +3467,71 @@ fn worker_tool_definitions(sandbox_enabled: bool) -> Vec<Value> {
                         "text": { "type": "string" }
                     },
                     "required": ["text"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "list_hypotheses",
+                "description": "List hypotheses on the persistent SessionDb hypothesis board (OPEN, TESTING, VERIFIED, REFUTED, PIVOT).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "state": { "type": "string", "enum": ["OPEN", "TESTING", "VERIFIED", "REFUTED", "PIVOT"] }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "claim_hypothesis",
+                "description": "Atomically claim the highest-confidence OPEN hypothesis into TESTING state.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "transition_hypothesis",
+                "description": "Transition a hypothesis to VERIFIED, REFUTED, or PIVOT with bound real traffic tx_ids.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "state": { "type": "string", "enum": ["OPEN", "TESTING", "VERIFIED", "REFUTED", "PIVOT"] },
+                        "evidence_tx_ids": { "type": "array", "items": { "type": "integer" } },
+                        "reason": { "type": "string" }
+                    },
+                    "required": ["id", "state"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "pivot_hypothesis",
+                "description": "Mark a parent hypothesis PIVOT and spawn a linked child OPEN hypothesis when discovering an alternate exploit vector.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "parent_id": { "type": "string" },
+                        "asset_key": { "type": "string" },
+                        "category": { "type": "string" },
+                        "title": { "type": "string" },
+                        "pivot_reason": { "type": "string" },
+                        "confidence": { "type": "number" },
+                        "evidence_tx_ids": { "type": "array", "items": { "type": "integer" } }
+                    },
+                    "required": ["parent_id", "asset_key", "category", "pivot_reason"],
                     "additionalProperties": false
                 }
             }
@@ -4383,6 +4565,7 @@ mod tests {
             default_model: None,
             verified: true,
             updated_at: "test".to_string(),
+            profiles: Default::default(),
         };
         let mut roles = BTreeMap::new();
         roles.insert("actor_a".to_string(), "X-User: 1".to_string());

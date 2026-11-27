@@ -182,6 +182,24 @@ CREATE TABLE IF NOT EXISTS approval_requests (
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_session_status
     ON approval_requests(session_id, status);
+
+CREATE TABLE IF NOT EXISTS hypotheses (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    asset_key TEXT NOT NULL,
+    category TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL CHECK(state IN ('OPEN','TESTING','VERIFIED','REFUTED','PIVOT')),
+    confidence REAL NOT NULL DEFAULT 0.5,
+    evidence_tx_ids TEXT NOT NULL DEFAULT '[]',
+    assigned_worker TEXT,
+    parent_id TEXT,
+    pivot_reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hypotheses_session_state
+    ON hypotheses(session_id, state);
 "#;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -320,6 +338,23 @@ pub struct ApprovalRequest {
     pub status: String,
     pub decision_note: Option<String>,
     pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct HypothesisRow {
+    pub id: String,
+    pub session_id: String,
+    pub asset_key: String,
+    pub category: String,
+    pub title: String,
+    pub state: String,
+    pub confidence: f64,
+    pub evidence_tx_ids: Vec<u64>,
+    pub assigned_worker: Option<String>,
+    pub parent_id: Option<String>,
+    pub pivot_reason: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 #[derive(Clone)]
@@ -1704,6 +1739,251 @@ impl SessionDb {
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .context("Failed to list approval requests")
     }
+
+    // -------------------------------------------------------------------------
+    // 7. Persistent Hypothesis State Machine (OPEN -> TESTING -> VERIFIED/REFUTED/PIVOT)
+    // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_hypothesis(
+        &self,
+        session_id: &str,
+        asset_key: &str,
+        category: &str,
+        title: &str,
+        confidence: f64,
+        parent_id: Option<&str>,
+        pivot_reason: Option<&str>,
+    ) -> Result<String> {
+        ensure!(!asset_key.trim().is_empty(), "Hypothesis asset_key must not be empty");
+        ensure!(!category.trim().is_empty(), "Hypothesis category must not be empty");
+        let clamped_conf = confidence.clamp(0.0, 1.0);
+        let key_material = format!(
+            "{session_id}|{}|{}|{}",
+            asset_key.trim(),
+            category.trim().to_ascii_lowercase(),
+            parent_id.unwrap_or("")
+        );
+        let digest = sha256_hex(key_material.as_bytes());
+        let hyp_id = format!("hyp_{}", &digest[..12]);
+        let now = now_rfc3339();
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO hypotheses (
+                id, session_id, asset_key, category, title, state, confidence,
+                evidence_tx_ids, assigned_worker, parent_id, pivot_reason, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'OPEN', ?6, '[]', NULL, ?7, ?8, ?9, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE hypotheses.title END,
+                confidence = MAX(hypotheses.confidence, excluded.confidence),
+                updated_at = excluded.updated_at",
+            params![
+                hyp_id,
+                session_id,
+                asset_key.trim(),
+                category.trim().to_ascii_lowercase(),
+                title.trim(),
+                clamped_conf,
+                parent_id,
+                pivot_reason,
+                now
+            ],
+        )
+        .context("Failed to upsert hypothesis")?;
+        Ok(hyp_id)
+    }
+
+    pub fn get_hypothesis(&self, id: &str) -> Result<Option<HypothesisRow>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id, session_id, asset_key, category, title, state, confidence,
+                    evidence_tx_ids, assigned_worker, parent_id, pivot_reason, created_at, updated_at
+             FROM hypotheses
+             WHERE id = ?1",
+            params![id],
+            row_to_hypothesis,
+        )
+        .optional()
+        .context("Failed to load hypothesis")
+    }
+
+    pub fn list_hypotheses(
+        &self,
+        session_id: &str,
+        state_filter: Option<&str>,
+    ) -> Result<Vec<HypothesisRow>> {
+        let norm_state = state_filter.map(|s| s.trim().to_ascii_uppercase());
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, asset_key, category, title, state, confidence,
+                    evidence_tx_ids, assigned_worker, parent_id, pivot_reason, created_at, updated_at
+             FROM hypotheses
+             WHERE session_id = ?1
+               AND (?2 IS NULL OR state = ?2)
+             ORDER BY confidence DESC, created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id, norm_state], row_to_hypothesis)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to list hypotheses")
+    }
+
+    pub fn claim_next_open_hypothesis(
+        &self,
+        session_id: &str,
+        worker_id: &str,
+    ) -> Result<Option<HypothesisRow>> {
+        let now = now_rfc3339();
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("Failed to start hypothesis claim transaction")?;
+        let next_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM hypotheses
+                 WHERE session_id = ?1 AND state = 'OPEN'
+                 ORDER BY confidence DESC, created_at ASC
+                 LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("Failed to query next OPEN hypothesis")?;
+        let Some(hid) = next_id else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        tx.execute(
+            "UPDATE hypotheses
+             SET state = 'TESTING', assigned_worker = ?2, updated_at = ?3
+             WHERE id = ?1",
+            params![hid, worker_id, now],
+        )
+        .context("Failed to claim hypothesis into TESTING state")?;
+        let claimed = tx.query_row(
+            "SELECT id, session_id, asset_key, category, title, state, confidence,
+                    evidence_tx_ids, assigned_worker, parent_id, pivot_reason, created_at, updated_at
+             FROM hypotheses WHERE id = ?1",
+            params![hid],
+            row_to_hypothesis,
+        )?;
+        tx.commit()?;
+        Ok(Some(claimed))
+    }
+
+    pub fn transition_hypothesis(
+        &self,
+        id: &str,
+        new_state: &str,
+        evidence_tx_ids: &[u64],
+        reason: Option<&str>,
+    ) -> Result<HypothesisRow> {
+        let norm_state = new_state.trim().to_ascii_uppercase();
+        ensure!(
+            matches!(norm_state.as_str(), "OPEN" | "TESTING" | "VERIFIED" | "REFUTED" | "PIVOT"),
+            "Invalid hypothesis state '{new_state}' (expected OPEN, TESTING, VERIFIED, REFUTED, or PIVOT)"
+        );
+        if norm_state == "VERIFIED" {
+            ensure!(
+                !evidence_tx_ids.is_empty(),
+                "Transitioning hypothesis '{id}' to VERIFIED requires at least one real evidence tx_id"
+            );
+        }
+
+        let now = now_rfc3339();
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("Failed to begin hypothesis transition transaction")?;
+
+        let existing = tx
+            .query_row(
+                "SELECT id, session_id, asset_key, category, title, state, confidence,
+                        evidence_tx_ids, assigned_worker, parent_id, pivot_reason, created_at, updated_at
+                 FROM hypotheses WHERE id = ?1",
+                params![id],
+                row_to_hypothesis,
+            )
+            .optional()?
+            .with_context(|| format!("Hypothesis '{id}' not found"))?;
+
+        let mut merged_txs = existing.evidence_tx_ids;
+        for &tid in evidence_tx_ids {
+            let tid_i64 = i64::try_from(tid).unwrap_or(i64::MAX);
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT tx_id FROM traffic WHERE tx_id = ?1 AND session_id = ?2",
+                    params![tid_i64, existing.session_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            ensure!(
+                exists.is_some(),
+                "Traffic tx_id={tid} does not exist in session '{}'",
+                existing.session_id
+            );
+            if !merged_txs.contains(&tid) {
+                merged_txs.push(tid);
+            }
+        }
+        let encoded_txs = serde_json::to_string(&merged_txs).unwrap_or_else(|_| "[]".to_string());
+
+        tx.execute(
+            "UPDATE hypotheses
+             SET state = ?2,
+                 evidence_tx_ids = ?3,
+                 pivot_reason = COALESCE(?4, pivot_reason),
+                 updated_at = ?5
+             WHERE id = ?1",
+            params![id, norm_state, encoded_txs, reason, now],
+        )
+        .context("Failed to update hypothesis state")?;
+
+        let updated = tx.query_row(
+            "SELECT id, session_id, asset_key, category, title, state, confidence,
+                    evidence_tx_ids, assigned_worker, parent_id, pivot_reason, created_at, updated_at
+             FROM hypotheses WHERE id = ?1",
+            params![id],
+            row_to_hypothesis,
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pivot_hypothesis(
+        &self,
+        parent_id: &str,
+        new_asset_key: &str,
+        new_category: &str,
+        title: &str,
+        pivot_reason: &str,
+        confidence: f64,
+        evidence_tx_ids: &[u64],
+    ) -> Result<HypothesisRow> {
+        ensure!(!pivot_reason.trim().is_empty(), "pivot_reason must not be empty");
+        let parent = self
+            .get_hypothesis(parent_id)?
+            .with_context(|| format!("Parent hypothesis '{parent_id}' not found"))?;
+        if matches!(parent.state.as_str(), "OPEN" | "TESTING") {
+            let _ = self.transition_hypothesis(
+                parent_id,
+                "PIVOT",
+                evidence_tx_ids,
+                Some(pivot_reason),
+            )?;
+        }
+        let child_id = self.upsert_hypothesis(
+            &parent.session_id,
+            new_asset_key,
+            new_category,
+            title,
+            confidence,
+            Some(parent_id),
+            Some(pivot_reason),
+        )?;
+        self.get_hypothesis(&child_id)?
+            .context("Failed to load newly created pivot hypothesis")
+    }
 }
 
 fn list_nodes_on_conn(conn: &Connection, session_id: &str) -> Result<Vec<DagNode>> {
@@ -1831,6 +2111,26 @@ fn row_to_approval_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<Approval
         status: row.get(6)?,
         decision_note: row.get(7)?,
         created_at: row.get(8)?,
+    })
+}
+
+fn row_to_hypothesis(row: &rusqlite::Row<'_>) -> rusqlite::Result<HypothesisRow> {
+    let raw_txs: String = row.get(7)?;
+    let evidence_tx_ids: Vec<u64> = serde_json::from_str(&raw_txs).unwrap_or_default();
+    Ok(HypothesisRow {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        asset_key: row.get(2)?,
+        category: row.get(3)?,
+        title: row.get(4)?,
+        state: row.get(5)?,
+        confidence: row.get(6)?,
+        evidence_tx_ids,
+        assigned_worker: row.get(8)?,
+        parent_id: row.get(9)?,
+        pivot_reason: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
 }
 
@@ -2184,6 +2484,74 @@ mod tests {
         assert_eq!(db.latest_session()?.unwrap().session_id, sid);
 
         fs::remove_dir_all(&temp_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn hypothesis_state_machine_enforces_tx_proof_and_pivots() -> Result<()> {
+        let db = SessionDb::open_in_memory()?;
+        let sid = db.create_session("http://127.0.0.1:47652", Some("Hypothesis board test"), "test-model")?;
+
+        let h1 = db.upsert_hypothesis(
+            &sid,
+            "GET /users/<id>/documents/<doc>",
+            "bola",
+            "Verify cross-user document BOLA",
+            0.90,
+            None,
+            None,
+        )?;
+        let h2 = db.upsert_hypothesis(
+            &sid,
+            "POST /graphql",
+            "graphql_bola",
+            "Verify GraphQL mutation BOLA",
+            0.80,
+            None,
+            None,
+        )?;
+        assert_eq!(db.list_hypotheses(&sid, Some("OPEN"))?.len(), 2);
+
+        // Highest confidence hypothesis is claimed first into TESTING.
+        let claimed = db.claim_next_open_hypothesis(&sid, "worker-1")?.expect("claimed h1");
+        assert_eq!(claimed.id, h1);
+        assert_eq!(claimed.state, "TESTING");
+
+        // VERIFIED without real traffic tx_ids MUST fail!
+        assert!(db.transition_hypothesis(&h1, "VERIFIED", &[], None).is_err());
+        assert!(db.transition_hypothesis(&h1, "VERIFIED", &[9999], None).is_err());
+
+        // Insert real traffic tx and verify transition succeeds.
+        let tx_id = db.insert_traffic(
+            &sid,
+            "http_probe",
+            "GET",
+            "127.0.0.1:47652",
+            "/users/u1002/documents/doc1",
+            "GET /users/u1002/documents/doc1 HTTP/1.1\r\n\r\n",
+            Some(200),
+            "{}",
+            r#"{"owner":"u1002"}"#,
+            "",
+            5,
+        )?;
+        let verified = db.transition_hypothesis(&h1, "VERIFIED", &[tx_id], Some("200 cross-owner leak"))?;
+        assert_eq!(verified.state, "VERIFIED");
+        assert_eq!(verified.evidence_tx_ids, vec![tx_id]);
+
+        // Pivot h2 into a child hypothesis while marking h2 PIVOT.
+        let child = db.pivot_hypothesis(
+            &h2,
+            "POST /graphql#updateDocument",
+            "graphql_bola",
+            "Test updateDocument mutation cross-owner write",
+            "Query blocked, pivoting to mutation",
+            0.88,
+            &[tx_id],
+        )?;
+        assert_eq!(child.state, "OPEN");
+        assert_eq!(child.parent_id.as_deref(), Some(h2.as_str()));
+        assert_eq!(db.get_hypothesis(&h2)?.unwrap().state, "PIVOT");
         Ok(())
     }
 }

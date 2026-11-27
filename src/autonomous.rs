@@ -1540,6 +1540,7 @@ mod tests {
             default_model: None,
             verified: true,
             updated_at: "test".to_string(),
+            profiles: Default::default(),
         };
         let cfg = AutonomousConfig {
             target: AutonomousTarget::Loopback(target_addr),
