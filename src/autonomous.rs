@@ -1261,6 +1261,7 @@ fn handle_record_finding(
         severity: Some(severity),
         category: Some(category),
         evidence_refs: refs,
+        chain_setup: Vec::new(),
         retest,
     });
 
@@ -1404,6 +1405,7 @@ mod tests {
             severity: Some("high".to_string()),
             category: Some("sqli".to_string()),
             evidence_refs: Vec::new(),
+            chain_setup: Vec::new(),
             retest: None,
         }];
         let compacted = compact_history(&mut messages, &traffic, &findings);

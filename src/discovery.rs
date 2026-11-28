@@ -125,7 +125,7 @@ fn collect_repo_files(
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
             if matches!(
                 ext,
-                "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "py" | "go" | "sql"
+                "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "py" | "go" | "rb" | "java" | "kt" | "sql"
             ) {
                 if acc.len() >= max_files {
                     *skipped += 1;
@@ -353,9 +353,15 @@ fn is_public_or_exempt_from_sibling_outlier(pattern: &str) -> bool {
         || trimmed.ends_with("/callback")
         || trimmed.starts_with("/public/")
         || trimmed.contains("/public/")
-        || trimmed.starts_with("/.well-known/")
+        || trimmed.contains("/jwks")
+        || trimmed.contains("/.well-known/")
         || trimmed.contains("/webhooks/")
         || trimmed.contains("/oauth/")
+        || trimmed.contains("form_token")
+        || trimmed.contains("trial-apps")
+        || trimmed.ends_with("/system-features")
+        || trimmed.ends_with("/setup")
+        || trimmed.ends_with("/init")
 }
 
 fn is_route_boundary_line(trimmed: &str) -> bool {
@@ -543,6 +549,13 @@ fn detect_auth_hint_ex(
         "account_initialization_required",
         "service_api_account_admission",
         "account_admission",
+        "@endpoint(",
+        "requirements=",
+        "get_preview_app",
+        "capability_token",
+        "@preauthorize(",
+        "@secured(",
+        "@rolesallowed(",
         "web_app_auth",
         "validate_app_token",
         "validate_dataset_token",
@@ -594,6 +607,9 @@ fn has_admin_guard_hint(lines: &[&str], center_idx: usize, guarded_configs: &BTr
         "role != \"admin\"",
         "role == 'admin'",
         "role != 'admin'",
+        "hasrole('admin')",
+        "hasrole(\"admin\")",
+        "hasauthority('admin')",
     ]
     .iter()
     .any(|n| lower.contains(n))
@@ -722,15 +738,18 @@ fn resolve_ts_template_expr(raw: &str, ts_enums: &BTreeMap<String, String>) -> S
         let replacement = if let Some(val) = ts_enums.get(expr) {
             val.clone()
         } else if let Some((_, member)) = expr.rsplit_once('.') {
-            // Fallback: convert PascalCase enum member (e.g. ApiPath.Rest -> rest)
-            let mut slug = String::new();
-            for (i, ch) in member.chars().enumerate() {
-                if ch.is_uppercase() && i > 0 {
-                    slug.push('-');
+            if member.chars().all(|c| !c.is_ascii_lowercase()) {
+                member.to_ascii_lowercase().replace('_', "-")
+            } else {
+                let mut slug = String::new();
+                for (i, ch) in member.chars().enumerate() {
+                    if ch.is_uppercase() && i > 0 {
+                        slug.push('-');
+                    }
+                    slug.push(ch.to_ascii_lowercase());
                 }
-                slug.push(ch.to_ascii_lowercase());
+                slug
             }
-            slug
         } else {
             format!(":{expr}")
         };
@@ -739,8 +758,103 @@ fn resolve_ts_template_expr(raw: &str, ts_enums: &BTreeMap<String, String>) -> S
     out
 }
 
+fn parse_ts_imports(base_dir: &Path, content: &str) -> BTreeMap<String, String> {
+    let mut imports = BTreeMap::new();
+    let lines: Vec<&str> = content.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t.starts_with("import ") || t.starts_with("export {") {
+            let mut stmt = t.to_string();
+            let mut j = i + 1;
+            while !stmt.contains(" from ") && !stmt.ends_with(';') && j < lines.len() && j < i + 25 {
+                stmt.push(' ');
+                stmt.push_str(lines[j].trim());
+                j += 1;
+            }
+            if let Some((_, from_part)) = stmt.split_once(" from ")
+                && let Some(spec) = extract_first_quoted(from_part)
+            {
+                let resolved = resolve_ts_import(base_dir, &spec);
+                if let Some(br_start) = stmt.find('{')
+                    && let Some(br_end) = stmt[br_start + 1..].find('}')
+                {
+                    for sym in stmt[br_start + 1..br_start + 1 + br_end].split(',') {
+                        let name = sym.split(" as ").last().unwrap_or("").trim();
+                        if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                            imports.insert(name.to_string(), resolved.clone());
+                        }
+                    }
+                } else if let Some(rest) = stmt.strip_prefix("import ")
+                    && let Some((default_sym, _)) = rest.split_once(" from ")
+                {
+                    let name = default_sym.trim();
+                    if !name.is_empty() && !name.contains(' ') {
+                        imports.insert(name.to_string(), resolved);
+                    }
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    imports
+}
+
+fn collect_inline_register_scopes(lines: &[&str]) -> Vec<(usize, usize, String)> {
+    let mut scopes = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if !line.contains(".register(") {
+            continue;
+        }
+        let header = lines[idx..(idx + 4).min(lines.len())].join(" ");
+        let is_inline_cb = header.contains("async (")
+            || header.contains("async(")
+            || header.contains("=> {")
+            || header.contains("function(");
+        if !is_inline_cb {
+            continue;
+        }
+        let Some(reg_col) = line.find(".register(") else {
+            continue;
+        };
+        let mut paren_depth: i32 = 0;
+        let mut started = false;
+        let mut end_idx = idx;
+        'scan: for (li, l) in lines.iter().enumerate().skip(idx) {
+            let slice = if li == idx { &l[reg_col + ".register".len()..] } else { l };
+            for ch in slice.chars() {
+                if ch == '(' {
+                    paren_depth += 1;
+                    started = true;
+                } else if ch == ')' {
+                    paren_depth -= 1;
+                    if started && paren_depth == 0 {
+                        end_idx = li;
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        if end_idx > idx {
+            let tail_start = end_idx.saturating_sub(3);
+            let tail = lines[tail_start..=(end_idx + 1).min(lines.len() - 1)].join(" ");
+            if let Some(p_pos) = tail.rfind("prefix")
+                && let Some(pref) = extract_first_quoted(&tail[p_pos..])
+            {
+                let norm = normalize_route_path(&pref);
+                if norm != "/" {
+                    scopes.push((idx, end_idx, norm));
+                }
+            }
+        }
+    }
+    scopes
+}
+
 /// Pass 1: Build cross-file mount prefix maps for:
-/// - Fastify/Express (`register(ctrl, { prefix })` including nested multi-hop chains)
+/// - Fastify/Express (`register(ctrl, { prefix })` including nested inline scopes & multi-hop chains)
 /// - Flask (`Blueprint(..., url_prefix=...)` in package `__init__.py` or blueprint module)
 /// - Django (recursive `path("prefix/", include("mod.urls"))` DAG + package `urls/*.py` inheritance)
 fn build_mount_prefix_map(file_contents: &[(String, String)]) -> BTreeMap<String, String> {
@@ -751,62 +865,66 @@ fn build_mount_prefix_map(file_contents: &[(String, String)]) -> BTreeMap<String
     let mut django_url_files: BTreeSet<String> = BTreeSet::new();
 
     for (rel, content) in file_contents {
-        // 1. TS/JS Fastify `register(ident, { prefix: '/v1/...' })`
+        // 1. TS/JS Fastify `register(ident, { prefix: '/v1/...' })` + nested inline scopes
         if rel.ends_with(".ts") || rel.ends_with(".js") || rel.ends_with(".mjs") {
-            let mut imports: BTreeMap<String, String> = BTreeMap::new();
             let base_dir = Path::new(rel).parent().unwrap_or_else(|| Path::new(""));
             let from_stem = rel
                 .trim_end_matches(".ts")
                 .trim_end_matches(".js")
                 .trim_end_matches(".mjs")
                 .to_string();
-            for line in content.lines() {
+            let imports = parse_ts_imports(base_dir, content);
+            let lines: Vec<&str> = content.lines().collect();
+            let inline_scopes = collect_inline_register_scopes(&lines);
+
+            // Track barrel/router maps (`export const FOO_ROUTER_MAP = { [k]: registerBar }`)
+            for line in &lines {
                 let t = line.trim();
-                if t.starts_with("import ")
-                    && t.contains(" from ")
-                    && let Some((_, from_part)) = t.split_once(" from ")
-                    && let Some(spec) = extract_first_quoted(from_part)
-                {
-                    let resolved = resolve_ts_import(base_dir, &spec);
-                    if let Some(br_start) = t.find('{')
-                        && let Some(br_end) = t[br_start + 1..].find('}')
-                    {
-                        for sym in t[br_start + 1..br_start + 1 + br_end].split(',') {
-                            let name = sym.split(" as ").last().unwrap_or("").trim();
-                            if !name.is_empty() {
-                                imports.insert(name.to_string(), resolved.clone());
-                            }
-                        }
-                    } else if let Some(rest) = t.strip_prefix("import ")
-                        && let Some((default_sym, _)) = rest.split_once(" from ")
-                    {
-                        let name = default_sym.trim();
-                        if !name.is_empty() && !name.contains(' ') {
-                            imports.insert(name.to_string(), resolved);
+                if t.contains("register") && (t.contains("]:") || t.contains("Router")) {
+                    for (sym, target_stem) in &imports {
+                        if sym.contains("Router") && t.contains(sym.as_str()) && target_stem != &from_stem {
+                            ts_edges.push((from_stem.clone(), target_stem.clone(), "/".to_string()));
                         }
                     }
                 }
             }
 
-            let lines: Vec<&str> = content.lines().collect();
             for (idx, line) in lines.iter().enumerate() {
-                if line.contains(".register(") {
-                    let window = lines[idx..(idx + 5).min(lines.len())].join(" ");
-                    if let Some(reg_pos) = window.find(".register(") {
-                        let after = &window[reg_pos + ".register(".len()..];
-                        let ident = after
-                            .split([',', ')', ' ', '\t'])
-                            .find(|s| !s.is_empty())
-                            .unwrap_or("");
-                        if let Some(p_pos) = after.find("prefix")
-                            && let Some(pref) = extract_first_quoted(&after[p_pos..])
-                            && let Some(target_stem) = imports.get(ident)
-                        {
-                            let norm = normalize_route_path(&pref);
-                            if norm != "/" {
-                                ts_edges.push((from_stem.clone(), target_stem.clone(), norm));
-                            }
+                if !line.contains(".register(") && !line.contains("withRoutePrefix(") {
+                    continue;
+                }
+                let enclosing_prefix: String = inline_scopes
+                    .iter()
+                    .filter(|(s, e, _)| idx > *s && idx < *e)
+                    .fold(String::new(), |acc, (_, _, p)| {
+                        if acc.is_empty() {
+                            p.clone()
+                        } else {
+                            join_prefix(Some(&acc), p)
                         }
+                    });
+
+                let window = lines[idx..(idx + 5).min(lines.len())].join(" ");
+                if let Some(reg_pos) = window.find(".register(") {
+                    let after = &window[reg_pos + ".register(".len()..];
+                    let ident = after
+                        .split([',', ')', ' ', '\t', '('])
+                        .find(|s| !s.is_empty() && *s != "withRoutePrefix")
+                        .unwrap_or("");
+                    if let Some(target_stem) = imports.get(ident) {
+                        let local_pref = after
+                            .find("prefix")
+                            .and_then(|p_pos| extract_first_quoted(&after[p_pos..]))
+                            .map(|p| normalize_route_path(&p))
+                            .unwrap_or_else(|| "/".to_string());
+                        let combined = if enclosing_prefix.is_empty() {
+                            local_pref
+                        } else if local_pref == "/" {
+                            enclosing_prefix
+                        } else {
+                            join_prefix(Some(&enclosing_prefix), &local_pref)
+                        };
+                        ts_edges.push((from_stem.clone(), target_stem.clone(), combined));
                     }
                 }
             }
@@ -868,23 +986,37 @@ fn build_mount_prefix_map(file_contents: &[(String, String)]) -> BTreeMap<String
         }
     }
 
-    // Compose multi-hop Fastify prefixes (up to 4 hops)
+    // Compose multi-hop Fastify prefixes (up to 6 hops, including pass-through `/` edges & `@app/` aliases)
     let mut ts_prefix_by_stem: BTreeMap<String, String> = BTreeMap::new();
     for (_, to, pref) in &ts_edges {
-        ts_prefix_by_stem.entry(to.clone()).or_insert_with(|| pref.clone());
+        if pref != "/" {
+            ts_prefix_by_stem.entry(to.clone()).or_insert_with(|| pref.clone());
+        }
     }
-    for _ in 0..4 {
+    for _ in 0..6 {
         let snapshot = ts_prefix_by_stem.clone();
         for (from, to, pref) in &ts_edges {
-            if let Some(parent_pref) = snapshot.get(from) {
-                let composed = join_prefix(Some(parent_pref), pref);
-                ts_prefix_by_stem.insert(to.clone(), composed);
-            } else {
-                // Also match `foo/index` when edge starts from `foo/index` and parent points to `foo`
-                let from_dir = from.trim_end_matches("/index");
-                if let Some(parent_pref) = snapshot.get(from_dir) {
-                    let composed = join_prefix(Some(parent_pref), pref);
-                    ts_prefix_by_stem.insert(to.clone(), composed);
+            let from_dir = from.trim_end_matches("/index");
+            let from_no_src = from.strip_prefix("src/").unwrap_or(from);
+            let from_dir_no_src = from_dir.strip_prefix("src/").unwrap_or(from_dir);
+            let parent_pref = snapshot
+                .get(from)
+                .or_else(|| snapshot.get(from_dir))
+                .or_else(|| snapshot.get(from_no_src))
+                .or_else(|| snapshot.get(from_dir_no_src));
+            if let Some(pp) = parent_pref {
+                let composed = if pref == "/" {
+                    pp.clone()
+                } else {
+                    join_prefix(Some(pp), pref)
+                };
+                if composed != "/" {
+                    let should_update = ts_prefix_by_stem
+                        .get(to)
+                        .is_none_or(|cur| composed.len() > cur.len() && composed.contains(cur.as_str()));
+                    if should_update {
+                        ts_prefix_by_stem.insert(to.clone(), composed);
+                    }
                 }
             }
         }
@@ -976,6 +1108,13 @@ fn resolve_ts_import(base_dir: &Path, spec: &str) -> String {
         .trim_end_matches(".js")
         .trim_end_matches(".ts")
         .trim_end_matches(".mjs");
+    if let Some(aliased) = clean
+        .strip_prefix("@app/")
+        .or_else(|| clean.strip_prefix("@/"))
+        .or_else(|| clean.strip_prefix("~/"))
+    {
+        return aliased.trim_start_matches('/').to_string();
+    }
     if clean.starts_with('.') {
         let mut parts: Vec<String> = base_dir
             .to_string_lossy()
@@ -1086,13 +1225,18 @@ fn extract_nestjs_decorator_arg(
     if let Some(last_seg) = arg.rsplit('.').next() {
         let clean = last_seg.trim();
         if !clean.is_empty() && clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            let mut slug = String::new();
-            for (i, ch) in clean.chars().enumerate() {
-                if ch.is_uppercase() && i > 0 {
-                    slug.push('-');
+            let slug = if clean.chars().all(|c| !c.is_ascii_lowercase()) {
+                clean.to_ascii_lowercase().replace('_', "-")
+            } else {
+                let mut s = String::new();
+                for (i, ch) in clean.chars().enumerate() {
+                    if ch.is_uppercase() && i > 0 {
+                        s.push('-');
+                    }
+                    s.push(ch.to_ascii_lowercase());
                 }
-                slug.push(ch.to_ascii_lowercase());
-            }
+                s
+            };
             return Some(format!("/{slug}"));
         }
     }
@@ -1322,7 +1466,17 @@ fn inspect_sink_leads(rel_path: &str, content: &str, lines: &[&str], surface: &m
                 || ctx.contains("req.cookies")
                 || ctx.contains("request.cookies")
                 || ctx.contains("state_cookie")
-                || ctx.contains("state_key");
+                || ctx.contains("state_key")
+                || ctx.contains("verifystate")
+                || ctx.contains("verify_state")
+                || ctx.contains("jwt.verify")
+                || ctx.contains("jwtservice")
+                || ctx.contains("jws")
+                || ctx.contains("hmac")
+                || ctx.contains("timingsafeequal")
+                || ctx.contains("signstate")
+                || content.to_ascii_lowercase().contains("jwtwrapper")
+                || content.to_ascii_lowercase().contains("verifyoauthstate");
             if is_public_oauth && !binds_browser_session {
                 surface.sink_leads.push(format!(
                     "{rel_path}:{}: [oauth-callback-csrf] Public OAuth callback consumes state without browser-session binding",
@@ -1698,6 +1852,361 @@ fn inspect_trpc_file(
     }
 }
 
+fn singularize_rails_resource(name: &str) -> String {
+    if let Some(stem) = name.strip_suffix("ies") {
+        format!("{stem}y")
+    } else if let Some(stem) = name.strip_suffix('s')
+        && !name.ends_with("ss")
+    {
+        stem.to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+fn inspect_rails_routes(rel_path: &str, lines: &[&str], sample_id: &str, surface: &mut RepoSurface) {
+    // Track nested `namespace :api do`, `scope '/v1' do`, `resources :users do` blocks
+    let mut scope_stack: Vec<Option<String>> = Vec::new();
+    let current_prefix = |stack: &[Option<String>]| -> String {
+        let mut p = String::new();
+        for seg in stack.iter().flatten() {
+            if p.is_empty() {
+                p = normalize_route_path(seg);
+            } else {
+                p = join_prefix(Some(&p), seg);
+            }
+        }
+        p
+    };
+
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t == "end" {
+            scope_stack.pop();
+            continue;
+        }
+        if t.contains(".routes.draw do") {
+            scope_stack.push(None);
+            continue;
+        }
+
+        if let Some(rest) = t.strip_prefix("namespace ") {
+            let seg = rest
+                .split([' ', ',', '\t'])
+                .next()
+                .unwrap_or("")
+                .trim_start_matches(':')
+                .trim_matches(['\'', '"']);
+            if t.ends_with(" do") && !seg.is_empty() {
+                scope_stack.push(Some(format!("/{seg}")));
+            }
+            continue;
+        }
+
+        if let Some(rest) = t.strip_prefix("scope ") {
+            let seg = extract_first_quoted(rest)
+                .or_else(|| {
+                    rest.split([' ', ',', '\t'])
+                        .next()
+                        .map(|s| s.trim_start_matches(':').to_string())
+                })
+                .unwrap_or_default();
+            if t.ends_with(" do") {
+                scope_stack.push((!seg.is_empty()).then(|| normalize_route_path(&seg)));
+            }
+            continue;
+        }
+
+        if let Some(rest) = t.strip_prefix("resources ").or_else(|| t.strip_prefix("resource ")) {
+            let is_singular = t.starts_with("resource ");
+            let res_name = rest
+                .split([',', ' ', '\t'])
+                .next()
+                .unwrap_or("")
+                .trim_start_matches(':')
+                .trim_matches(['\'', '"']);
+            if !res_name.is_empty() {
+                let mut actions: Vec<&str> = Vec::new();
+                if let Some(only_pos) = rest.find("only:") {
+                    let after = &rest[only_pos + 5..];
+                    for act in ["index", "show", "create", "update", "destroy"] {
+                        if after.contains(&format!(":{act}")) || after.contains(&format!("\"{act}\"")) || after.contains(&format!("'{act}'")) {
+                            actions.push(act);
+                        }
+                    }
+                } else {
+                    actions.extend(["index", "show", "create", "update", "destroy"]);
+                }
+                let base_pref = current_prefix(&scope_stack);
+                let coll_path = if base_pref.is_empty() {
+                    format!("/{res_name}")
+                } else {
+                    join_prefix(Some(&base_pref), &format!("/{res_name}"))
+                };
+                for act in actions {
+                    let (meth, pat) = match act {
+                        "index" => ("GET", coll_path.clone()),
+                        "create" => ("POST", coll_path.clone()),
+                        "show" => (
+                            "GET",
+                            if is_singular {
+                                coll_path.clone()
+                            } else {
+                                format!("{coll_path}/:id")
+                            },
+                        ),
+                        "update" => (
+                            "PATCH",
+                            if is_singular {
+                                coll_path.clone()
+                            } else {
+                                format!("{coll_path}/:id")
+                            },
+                        ),
+                        "destroy" => (
+                            "DELETE",
+                            if is_singular {
+                                coll_path.clone()
+                            } else {
+                                format!("{coll_path}/:id")
+                            },
+                        ),
+                        _ => continue,
+                    };
+                    let (probe_path, has_param) = materialize_probe_path(&pat, sample_id);
+                    surface.routes.push(DiscoveredRoute {
+                        method: meth.to_string(),
+                        pattern: pat,
+                        probe_path,
+                        framework: "rails",
+                        source: rel_path.to_string(),
+                        line: (idx + 1) as u32,
+                        has_param,
+                        has_auth_hint: false,
+                        sibling_rbac_outlier: false,
+                    });
+                }
+                if t.ends_with(" do") {
+                    let nested = if is_singular {
+                        format!("/{res_name}")
+                    } else {
+                        let sing = singularize_rails_resource(res_name);
+                        format!("/{res_name}/:{sing}_id")
+                    };
+                    scope_stack.push(Some(nested));
+                }
+            }
+            continue;
+        }
+
+        if t == "collection do" {
+            // Inside `resources :users do`, a `collection do` block targets `/users/<action>`
+            // rather than `/users/:user_id/<action>`, so mark a collection override frame.
+            scope_stack.push(Some("__COLLECTION__".to_string()));
+            continue;
+        }
+        if t == "member do" {
+            scope_stack.push(None);
+            continue;
+        }
+        if t.ends_with(" do") {
+            scope_stack.push(None);
+            continue;
+        }
+
+        for (verb, meth) in [
+            ("get ", "GET"),
+            ("post ", "POST"),
+            ("put ", "PUT"),
+            ("patch ", "PATCH"),
+            ("delete ", "DELETE"),
+            ("match ", "ALL"),
+        ] {
+            if let Some(rest) = t.strip_prefix(verb) {
+                let raw_path = extract_first_quoted(rest).or_else(|| {
+                    let sym = rest
+                        .trim_start()
+                        .strip_prefix(':')?
+                        .split([',', ' ', '\t'])
+                        .next()?;
+                    (!sym.is_empty() && sym.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                        .then(|| format!("/{sym}"))
+                });
+                if let Some(raw_path) = raw_path {
+                    let in_collection = scope_stack
+                        .last()
+                        .and_then(|s| s.as_deref())
+                        == Some("__COLLECTION__");
+                    let mut effective_stack: Vec<Option<String>> = scope_stack
+                        .iter()
+                        .filter(|s| s.as_deref() != Some("__COLLECTION__"))
+                        .cloned()
+                        .collect();
+                    if in_collection
+                        && let Some(Some(last_res)) = effective_stack.last_mut()
+                        && let Some((coll, param)) = last_res.rsplit_once('/')
+                        && param.starts_with(':')
+                    {
+                        *last_res = coll.to_string();
+                    }
+                    let base_pref = current_prefix(&effective_stack);
+                    let full_pattern = if base_pref.is_empty() {
+                        normalize_route_path(&raw_path)
+                    } else {
+                        join_prefix(Some(&base_pref), &raw_path)
+                    };
+                    let (probe_path, has_param) = materialize_probe_path(&full_pattern, sample_id);
+                    surface.routes.push(DiscoveredRoute {
+                        method: meth.to_string(),
+                        pattern: full_pattern,
+                        probe_path,
+                        framework: "rails",
+                        source: rel_path.to_string(),
+                        line: (idx + 1) as u32,
+                        has_param,
+                        has_auth_hint: false,
+                        sibling_rbac_outlier: false,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn inspect_spring_file(
+    rel_path: &str,
+    lines: &[&str],
+    sample_id: &str,
+    file_router_auth: bool,
+    guarded_configs: &BTreeSet<String>,
+    surface: &mut RepoSurface,
+    admin_guarded_routes: &mut BTreeSet<(String, u32)>,
+) {
+    let mut class_prefix: Option<String> = None;
+    let mut class_auth = false;
+    let mut seen_class_decl = false;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t.starts_with("//") || t.starts_with('*') {
+            continue;
+        }
+        if !seen_class_decl {
+            if t.starts_with("@RequestMapping")
+                && let Some(p) = extract_first_quoted(t)
+            {
+                class_prefix = Some(normalize_route_path(&p));
+                continue;
+            }
+            if t.starts_with("@PreAuthorize") || t.starts_with("@Secured") || t.starts_with("@RolesAllowed") {
+                class_auth = true;
+                continue;
+            }
+            if t.contains("class ") || t.contains("interface ") {
+                seen_class_decl = true;
+                continue;
+            }
+        }
+
+        for (ann, meth) in [
+            ("@GetMapping", "GET"),
+            ("@PostMapping", "POST"),
+            ("@PutMapping", "PUT"),
+            ("@PatchMapping", "PATCH"),
+            ("@DeleteMapping", "DELETE"),
+            ("@RequestMapping", "GET"),
+        ] {
+            if t.starts_with(ann) {
+                let raw_sub = extract_first_quoted(t).unwrap_or_else(|| "/".to_string());
+                let resolved_meth = if ann == "@RequestMapping" {
+                    if t.contains("RequestMethod.POST") {
+                        "POST"
+                    } else if t.contains("RequestMethod.PUT") {
+                        "PUT"
+                    } else if t.contains("RequestMethod.PATCH") {
+                        "PATCH"
+                    } else if t.contains("RequestMethod.DELETE") {
+                        "DELETE"
+                    } else {
+                        "GET"
+                    }
+                } else {
+                    meth
+                };
+                let full_pattern = join_prefix(class_prefix.as_deref(), &raw_sub);
+                let (probe_path, has_param) = materialize_probe_path(&full_pattern, sample_id);
+                let auth = detect_auth_hint_ex(lines, idx, file_router_auth, class_auth, guarded_configs);
+                if has_admin_guard_hint(lines, idx, guarded_configs) {
+                    admin_guarded_routes.insert((rel_path.to_string(), (idx + 1) as u32));
+                }
+                surface.routes.push(DiscoveredRoute {
+                    method: resolved_meth.to_string(),
+                    pattern: full_pattern,
+                    probe_path,
+                    framework: "spring_boot",
+                    source: rel_path.to_string(),
+                    line: (idx + 1) as u32,
+                    has_param,
+                    has_auth_hint: auth,
+                    sibling_rbac_outlier: false,
+                });
+                break;
+            }
+        }
+    }
+}
+
+fn inspect_edge_fetch_routes(
+    rel_path: &str,
+    content: &str,
+    lines: &[&str],
+    sample_id: &str,
+    file_router_auth: bool,
+    guarded_configs: &BTreeSet<String>,
+    surface: &mut RepoSurface,
+) {
+    if !content.contains("fetch(") || !content.contains("pathname") {
+        return;
+    }
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t.starts_with("//") || t.starts_with('*') {
+            continue;
+        }
+        if (t.contains(".pathname ===") || t.contains(".pathname==") || t.contains(".pathname.startsWith("))
+            && let Some(pos) = t.find("pathname")
+            && let Some(raw_path) = extract_quoted_path(&t[pos..])
+        {
+            let ctx = if t.contains("method") {
+                t.to_string()
+            } else {
+                lines[idx..(idx + 2).min(lines.len())].join(" ")
+            };
+            let method = ["POST", "PUT", "PATCH", "DELETE", "GET"]
+                .into_iter()
+                .find(|m| ctx.contains(&format!("'{m}'")) || ctx.contains(&format!("\"{m}\"")))
+                .unwrap_or("GET");
+            let full_pattern = normalize_route_path(&raw_path);
+            let (probe_path, has_param) = materialize_probe_path(&full_pattern, sample_id);
+            surface.routes.push(DiscoveredRoute {
+                method: method.to_string(),
+                pattern: full_pattern,
+                probe_path,
+                framework: "edge_worker_fetch",
+                source: rel_path.to_string(),
+                line: (idx + 1) as u32,
+                has_param,
+                has_auth_hint: detect_auth_hint_ex(lines, idx, file_router_auth, false, guarded_configs),
+                sibling_rbac_outlier: false,
+            });
+        }
+    }
+}
+
 fn inspect_file(
     rel_path: &str,
     content: &str,
@@ -1737,6 +2246,24 @@ fn inspect_file(
 
     if rel_path.ends_with(".go") {
         inspect_go_file(rel_path, &lines, sample_id, file_router_auth, &guarded_configs, surface);
+        return;
+    }
+    if rel_path.ends_with(".rb") {
+        if rel_path.ends_with("routes.rb") || content.contains(".routes.draw") {
+            inspect_rails_routes(rel_path, &lines, sample_id, surface);
+        }
+        return;
+    }
+    if rel_path.ends_with(".java") || rel_path.ends_with(".kt") {
+        inspect_spring_file(
+            rel_path,
+            &lines,
+            sample_id,
+            file_router_auth,
+            &guarded_configs,
+            surface,
+            admin_guarded_routes,
+        );
         return;
     }
     if rel_path.ends_with(".rs") {
@@ -2204,7 +2731,16 @@ fn inspect_file(
         return;
     }
 
-    // 5. Generic Express / Hono / Fastify (including `server.route({ method, url, onRequest })` object literals!)
+    // 5. Generic Express / Hono / Fastify + Cloudflare Durable Object `fetch(request)` routing
+    inspect_edge_fetch_routes(
+        rel_path,
+        content,
+        &lines,
+        sample_id,
+        file_router_auth,
+        &guarded_configs,
+        surface,
+    );
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.starts_with("//") || trimmed.starts_with('*') {
@@ -2668,6 +3204,40 @@ mod tests {
         assert_eq!(surface.files_scanned, 3);
         assert!(surface.truncated);
         assert_eq!(surface.files_skipped_by_cap, 2);
+        fs::remove_dir_all(&temp_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn discovers_rails_member_collection_spring_request_mapping_and_edge_worker_routes() -> Result<()> {
+        let temp_root = std::env::temp_dir().join(format!("august-disc-v06-{}", std::process::id()));
+        if temp_root.exists() {
+            fs::remove_dir_all(&temp_root)?;
+        }
+        fs::create_dir_all(temp_root.join("config"))?;
+        fs::create_dir_all(temp_root.join("java"))?;
+        fs::create_dir_all(temp_root.join("worker"))?;
+
+        fs::write(
+            temp_root.join("config/routes.rb"),
+            "Rails.application.routes.draw do\n  namespace :api do\n    resources :users, only: [:show] do\n      member do\n        post :archive\n      end\n      collection do\n        get :search\n      end\n    end\n  end\nend\n",
+        )?;
+        fs::write(
+            temp_root.join("java/OrderController.java"),
+            "@RestController\n@RequestMapping(\"/api/v2/orders\")\npublic class OrderController {\n  @PreAuthorize(\"hasRole('ADMIN')\")\n  @RequestMapping(value = \"/{id}/refund\", method = RequestMethod.POST)\n  public String refund() { return \"ok\"; }\n}\n",
+        )?;
+        fs::write(
+            temp_root.join("worker/do.ts"),
+            "export class TenantDO {\n  async fetch(request: Request) {\n    const url = new URL(request.url);\n    if (url.pathname === '/do/tenant/reset' && request.method === 'POST') return new Response('ok');\n    return new Response('404', { status: 404 });\n  }\n}\n",
+        )?;
+
+        let surface = discover_surface(&temp_root, "2002", None)?;
+        assert!(surface.routes.iter().any(|r| r.framework == "rails" && r.method == "GET" && r.pattern == "/api/users/:id"));
+        assert!(surface.routes.iter().any(|r| r.framework == "rails" && r.method == "POST" && r.pattern == "/api/users/:user_id/archive"));
+        assert!(surface.routes.iter().any(|r| r.framework == "rails" && r.method == "GET" && r.pattern == "/api/users/search"));
+        assert!(surface.routes.iter().any(|r| r.framework == "spring_boot" && r.method == "POST" && r.pattern == "/api/v2/orders/{id}/refund" && r.has_auth_hint));
+        assert!(surface.routes.iter().any(|r| r.framework == "edge_worker_fetch" && r.method == "POST" && r.pattern == "/do/tenant/reset"));
+
         fs::remove_dir_all(&temp_root)?;
         Ok(())
     }

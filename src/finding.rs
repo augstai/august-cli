@@ -46,6 +46,21 @@ pub struct Finding {
     pub evidence_refs: Vec<EvidenceRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retest: Option<RetestTarget>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain_setup: Vec<ChainSetupStep>,
+}
+
+// A chained-exploit setup step: replaying `request` re-mints the ephemeral artifact (opaque
+// cursor, session, token) that the exploit proof depends on. `extract_keys` name JSON fields in
+// the setup response carrying the fresh artifact; `replace_token` is the stale artifact value
+// embedded in the exploit wire that must be substituted before replaying it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChainSetupStep {
+    pub request: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extract_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_token: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -333,6 +348,547 @@ pub fn http_status(response: &str) -> Option<u16> {
     parts.next()?.parse().ok()
 }
 
+// =============================================================================
+// Executable regression tests (.august-cyber/regressions/<id>.sh)
+// =============================================================================
+
+pub fn regression_script_id(finding: &Finding) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(finding.title.as_bytes());
+    hasher.update(b"|");
+    hasher.update(finding.source.as_bytes());
+    hasher.update(b":");
+    hasher.update(finding.line.to_string().as_bytes());
+    hasher.update(b"|");
+    hasher.update(finding.request.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    let category = finding
+        .category
+        .as_deref()
+        .unwrap_or("finding")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    format!("{}-{}", category, &digest[..10])
+}
+
+fn collect_json_string_values(val: &serde_json::Value, out: &mut Vec<String>) {
+    match val {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_string_values(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values() {
+                collect_json_string_values(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+// Extract distinctive victim-leak markers from the captured exploit proof body. Markers are
+// string values long enough to be specific, excluding SQL echo text, the request path itself,
+// and generic scaffold tokens. Post-fix responses must no longer contain them.
+fn extract_leak_markers(exploit_request: &str, exploit_response: &str) -> Vec<String> {
+    let body = exploit_response
+        .split("\r\n\r\n")
+        .nth(1)
+        .unwrap_or("")
+        .trim();
+    if body.is_empty() {
+        return Vec::new();
+    }
+    let request_path = exploit_request
+        .lines()
+        .next()
+        .and_then(|line| line.split(' ').nth(1))
+        .unwrap_or("")
+        .to_string();
+    let mut candidates = Vec::new();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+        collect_json_string_values(&val, &mut candidates);
+    }
+    let mut markers = Vec::new();
+    for cand in candidates {
+        let trimmed = cand.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !(8..=80).contains(&trimmed.len())
+            || !trimmed.chars().any(|c| c.is_ascii_alphabetic())
+            || lower.contains("select ")
+            || lower.contains("where ")
+            || lower.contains("insert into")
+            || lower.contains("http/")
+            || trimmed.starts_with("HTTP")
+            || (!request_path.is_empty() && request_path.contains(trimmed))
+            || exploit_request.contains(trimmed)
+            || matches!(
+                lower.as_str(),
+                "application/json" | "close" | "keep-alive" | "utf-8"
+            )
+        {
+            continue;
+        }
+        // Raw-safe normalization: markers containing JSON-escaped characters (quotes, backslashes)
+        // never appear verbatim in raw response bytes. Fall back to the longest unescaped run so
+        // the shell `case` match works against the raw body (e.g. nested secret blobs).
+        let raw_safe = if trimmed.contains('"') || trimmed.contains('\\') {
+            trimmed
+                .split(['"', '\\'])
+                .max_by_key(|piece| piece.len())
+                .unwrap_or(trimmed)
+                .to_string()
+        } else {
+            trimmed.to_string()
+        };
+        if raw_safe.len() < 8 {
+            continue;
+        }
+        if !markers.contains(&raw_safe) {
+            markers.push(raw_safe);
+        }
+        if markers.len() >= 3 {
+            break;
+        }
+    }
+    markers
+}
+
+struct WireParts {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+fn parse_wire_for_curl(request: &str) -> Option<WireParts> {
+    let (head, body) = request.split_once("\r\n\r\n")?;
+    let mut lines = head.split("\r\n");
+    let first = lines.next()?;
+    let mut parts = first.split(' ');
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            let name_trim = name.trim();
+            if name_trim.eq_ignore_ascii_case("host")
+                || name_trim.eq_ignore_ascii_case("content-length")
+                || name_trim.eq_ignore_ascii_case("connection")
+            {
+                continue;
+            }
+            headers.push((name_trim.to_string(), value.trim().to_string()));
+        }
+    }
+    Some(WireParts {
+        method,
+        path,
+        headers,
+        body: body.to_string(),
+    })
+}
+
+fn shell_escape_single(raw: &str) -> String {
+    raw.replace('\'', "'\\''")
+}
+
+fn sanitize_base_url(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.' | '-' | '_'))
+        .collect();
+    if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+        cleaned
+    } else {
+        "http://127.0.0.1:8000".to_string()
+    }
+}
+
+fn curl_command_for_with_token(
+    base_var: &str,
+    wire: &WireParts,
+    replace_token: Option<&str>,
+) -> (String, bool) {
+    let clean_method = match wire.method.to_ascii_uppercase().as_str() {
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" => wire.method.to_ascii_uppercase(),
+        _ => "GET".to_string(),
+    };
+    let mut cmd = format!("curl -s --max-time 6 -X {clean_method}");
+    for (name, value) in &wire.headers {
+        cmd.push_str(&format!(
+            " -H '{}: {}'",
+            shell_escape_single(name),
+            shell_escape_single(value)
+        ));
+    }
+    if !wire.body.is_empty() {
+        cmd.push_str(&format!(
+            " --data '{}'",
+            shell_escape_single(&wire.body)
+        ));
+    }
+    // Single-quote the entire path/query so untrusted URL characters ($(...), `...`, $VAR, ")
+    // can never be expanded by the shell; splice "$august_chain_tok" only for the exact token.
+    if let Some(stale) = replace_token
+        && stale.len() >= 8
+        && let Some((prefix, suffix)) = wire.path.split_once(stale)
+    {
+        cmd.push_str(&format!(
+            " \"${{{base_var}}}\"'{}'\"$august_chain_tok\"'{}'",
+            shell_escape_single(prefix),
+            shell_escape_single(suffix)
+        ));
+        (cmd, true)
+    } else {
+        cmd.push_str(&format!(
+            " \"${{{base_var}}}\"'{}'",
+            shell_escape_single(&wire.path)
+        ));
+        (cmd, false)
+    }
+}
+
+fn curl_command_for(base_var: &str, wire: &WireParts) -> String {
+    curl_command_for_with_token(base_var, wire, None).0
+}
+
+fn extract_requested_session_id(body: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+    for key in ["session_id", "sid", "sessionId"] {
+        if let Some(val) = parsed.get(key).and_then(serde_json::Value::as_str)
+            && val.len() >= 6
+            && val.len() <= 128
+        {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+// Write an executable curl-based regression test asserting the secure end-state:
+// exit 0 exploit denied/clean · exit 1 exploit still reproduced · exit 2 owner control failing ·
+// exit 3 inconclusive. Owner positive-control expectation is calibrated live at generation time
+// when possible; without a live control the owner check is informational only.
+pub fn write_regression_script(root: &Path, finding: &Finding) -> Result<PathBuf> {
+    let canonical_root = root.canonicalize().context("Cannot resolve project folder")?;
+    let august_dir = ensure_safe_august_dir(&canonical_root)?;
+    let regressions_dir = august_dir.join("regressions");
+    if let Ok(meta) = fs::symlink_metadata(&regressions_dir) {
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_dir(),
+            ".august-cyber/regressions must be a real directory, not a symlink"
+        );
+    } else {
+        fs::create_dir_all(&regressions_dir).context("Cannot create .august-cyber/regressions")?;
+    }
+
+    let exploit_wire = parse_wire_for_curl(&finding.request)
+        .context("Exploit proof request is not parseable HTTP wire format")?;
+    let raw_default_base = finding
+        .retest
+        .as_ref()
+        .map(|t| format!("http://{}", t.address))
+        .or_else(|| {
+            finding
+                .request
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("host:"))
+                .map(|l| format!("http://{}", l[5..].trim()))
+        })
+        .unwrap_or_else(|| "http://127.0.0.1:8000".to_string());
+    let default_base = sanitize_base_url(&raw_default_base);
+
+    let category_str = finding.category.as_deref().unwrap_or("");
+    let owner_wire = finding
+        .retest
+        .as_ref()
+        .filter(|_| category_str != "session_fixation")
+        .and_then(|t| parse_wire_for_curl(&t.owner_request));
+    // Calibrate the owner positive-control expectation against the live target when possible.
+    let owner_expected_status = if category_str == "session_fixation" {
+        None
+    } else {
+        finding.retest.as_ref().and_then(|t| {
+            replay_request(t.address, &t.owner_request)
+                .ok()
+                .and_then(|resp| http_status(&resp))
+        })
+    };
+    // For state-changing CSRF and session fixation, a 2xx without CSRF/rotation IS the exploit;
+    // body text markers must not suppress FAIL on real apps whose JSON schema differs.
+    let markers = if matches!(category_str, "cookie_csrf" | "session_fixation" | "race_double_spend" | "webhook_replay") {
+        Vec::new()
+    } else {
+        extract_leak_markers(&finding.request, &finding.response)
+    };
+
+    let replace_token = finding
+        .chain_setup
+        .iter()
+        .find_map(|s| s.replace_token.as_deref());
+    let (exploit_curl, chain_substitution_active) =
+        curl_command_for_with_token("BASE_URL", &exploit_wire, replace_token);
+
+    let mut script = String::new();
+    script.push_str("#!/usr/bin/env bash\n");
+    script.push_str("# August Cyber executable regression test\n");
+    script.push_str(&format!("# Finding: {}\n", finding.title.replace('\n', " ")));
+    script.push_str(&format!(
+        "# Category: {} | Source: {}:{}\n",
+        finding.category.as_deref().unwrap_or("unknown"),
+        finding.source,
+        finding.line
+    ));
+    script.push_str("# Asserts the secure end-state: the exploit proof must be denied or stop leaking\n");
+    script.push_str("# victim data, while the owner positive control must keep its legitimate behavior.\n");
+    script.push_str("# Exit 0 secure · exit 1 EXPLOIT STILL REPRODUCED · exit 2 owner control failing · exit 3 inconclusive\n");
+    script.push_str("set -u\n");
+    script.push_str(&format!("BASE_URL=\"${{AUGUST_BASE_URL:-{default_base}}}\"\n\n"));
+
+    script.push_str("exploit_body_file=$(mktemp)\n");
+    script.push_str("exploit_headers_file=$(mktemp)\n");
+    script.push_str("setup_body_file=$(mktemp)\n");
+    script.push_str("trap 'rm -f \"$exploit_body_file\" \"$exploit_headers_file\" \"$setup_body_file\"' EXIT\n");
+
+    // Chain setup re-execution: refresh ephemeral artifacts (minted cursors, fixed sessions) so the
+    // exploit proof still replays after the target server restarts with a patch applied.
+    for (step_idx, step) in finding.chain_setup.iter().enumerate() {
+        let Some(setup_wire) = parse_wire_for_curl(&step.request) else {
+            continue;
+        };
+        let setup_curl = curl_command_for("BASE_URL", &setup_wire);
+        script.push_str(&format!(
+            "# chain setup {}: re-execute the artifact-minting prerequisite\n",
+            step_idx + 1
+        ));
+        script.push_str(&format!(
+            "setup_status=$({} -o \"$setup_body_file\" -w \"%{{http_code}}\")\n",
+            setup_curl
+        ));
+        script.push_str("setup_body=$(cat \"$setup_body_file\" 2>/dev/null || true)\n");
+        if chain_substitution_active && step.replace_token.is_some() {
+            script.push_str("august_chain_tok=\"\"\n");
+            for key in &step.extract_keys {
+                let safe_key: String = key
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .collect();
+                if safe_key.is_empty() {
+                    continue;
+                }
+                script.push_str(&format!(
+                    "[ -z \"$august_chain_tok\" ] && august_chain_tok=$(printf '%s' \"$setup_body\" | sed -n 's/.*\"{safe_key}\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' | head -n 1)\n"
+                ));
+            }
+            script.push_str(
+                "if [ -z \"$august_chain_tok\" ]; then echo \"INCONCLUSIVE: chain setup did not yield a fresh artifact (HTTP $setup_status)\"; exit 3; fi\n",
+            );
+        }
+        script.push('\n');
+    }
+    if category_str == "race_double_spend" {
+        // Race invariant: fire the proof request concurrently; a hardened endpoint serializes
+        // check-and-debit so at most one full-balance withdrawal can succeed. If zero requests
+        // received any HTTP response (target down), exit 3 (inconclusive) rather than PASS.
+        script.push_str("# race_double_spend: concurrent replay — at most one success is legitimate\n");
+        script.push_str("race_dir=$(mktemp -d)\n");
+        script.push_str("for i in 1 2 3 4; do\n");
+        script.push_str(&format!(
+            "  ( {} -o \"$race_dir/out$i\" -w \"%{{http_code}}\" > \"$race_dir/code$i\" 2>/dev/null ) &\n",
+            exploit_curl
+        ));
+        script.push_str("done\n");
+        script.push_str("wait\n");
+        script.push_str("race_successes=0\n");
+        script.push_str("race_responses=0\n");
+        script.push_str("for i in 1 2 3 4; do\n");
+        script.push_str("  code=$(cat \"$race_dir/code$i\" 2>/dev/null || true)\n");
+        script.push_str("  case \"$code\" in [1-5]??) race_responses=$((race_responses+1)) ;; esac\n");
+        script.push_str("  case \"$code\" in 2??) race_successes=$((race_successes+1)) ;; esac\n");
+        script.push_str("done\n");
+        script.push_str("cp \"$race_dir/out1\" \"$exploit_body_file\" 2>/dev/null || true\n");
+        script.push_str("rm -rf \"$race_dir\"\n");
+        script.push_str("if [ \"$race_responses\" -eq 0 ]; then\n");
+        script.push_str("  echo \"INCONCLUSIVE: target unreachable during concurrent race replay\"\n");
+        script.push_str("  exit 3\n");
+        script.push_str("fi\n");
+        script.push_str("exploit_status=200\n");
+        script.push_str("if [ \"$race_successes\" -le 1 ]; then exploit_status=409; fi\n");
+        script.push_str("exploit_body=$(cat \"$exploit_body_file\" 2>/dev/null || true)\n\n");
+    } else if category_str == "webhook_replay" {
+        // Replay invariant: the first delivery of a webhook may be legitimately accepted, but the
+        // exact same signed body delivered again must be rejected.
+        script.push_str("# webhook_replay: duplicate delivery must be rejected\n");
+        script.push_str(&format!(
+            "first_status=$({} -o /dev/null -w \"%{{http_code}}\")\n",
+            exploit_curl
+        ));
+        script.push_str(&format!(
+            "exploit_status=$({} -o \"$exploit_body_file\" -w \"%{{http_code}}\")\n",
+            exploit_curl
+        ));
+        script.push_str("exploit_body=$(cat \"$exploit_body_file\" 2>/dev/null || true)\n");
+        script.push_str("# exploit_status above is the SECOND identical delivery\n\n");
+    } else if category_str == "session_fixation" {
+        script.push_str(&format!(
+            "exploit_status=$({} -D \"$exploit_headers_file\" -o \"$exploit_body_file\" -w \"%{{http_code}}\")\n",
+            exploit_curl
+        ));
+        script.push_str("exploit_headers=$(cat \"$exploit_headers_file\" 2>/dev/null || true)\n");
+        script.push_str("exploit_body=$(cat \"$exploit_body_file\" 2>/dev/null || true)\n\n");
+    } else {
+        script.push_str(&format!(
+            "exploit_status=$({} -o \"$exploit_body_file\" -w \"%{{http_code}}\")\n",
+            exploit_curl
+        ));
+        script.push_str("exploit_body=$(cat \"$exploit_body_file\" 2>/dev/null || true)\n\n");
+    }
+
+    if let Some(owner) = &owner_wire {
+        let owner_curl = curl_command_for("BASE_URL", owner);
+        script.push_str(&format!(
+            "owner_status=$({} -o /dev/null -w \"%{{http_code}}\")\n",
+            owner_curl
+        ));
+        match owner_expected_status {
+            Some(status) if (200..=299).contains(&status) => {
+                script.push_str(&format!(
+                    "# Owner positive control calibrated at generation time: HTTP {status}\n"
+                ));
+                script.push_str("case \"$owner_status\" in\n");
+                script.push_str("  2??) ;;\n");
+                script.push_str("  *) echo \"REGRESSION INCONCLUSIVE: owner positive control returned HTTP $owner_status (expected 2xx)\"; exit 2;;\n");
+                script.push_str("esac\n\n");
+            }
+            Some(status) => {
+                script.push_str(&format!(
+                    "# Owner baseline control calibrated at generation time: HTTP {status} (denial baseline; must stay denied)\n"
+                ));
+                script.push_str("case \"$owner_status\" in\n");
+                script.push_str(&format!(
+                    "  {}) ;;\n",
+                    status
+                ));
+                script.push_str("  2??) echo \"REGRESSION NOTE: owner baseline unexpectedly succeeds (HTTP $owner_status); investigate scope change\" ;;\n");
+                script.push_str("esac\n\n");
+            }
+            None => {
+                script.push_str("# Owner control could not be calibrated at generation time; informational only\n");
+                script.push_str("# owner_status observed: $owner_status\n\n");
+            }
+        }
+    } else {
+        script.push_str("# No owner positive control recorded for this finding\n\n");
+    }
+
+    if category_str == "session_fixation" {
+        let requested_sid = extract_requested_session_id(&exploit_wire.body);
+        script.push_str("case \"$exploit_status\" in\n");
+        script.push_str("  400|401|403|404|409|422)\n");
+        script.push_str("    echo \"PASS: caller-selected session login denied with HTTP $exploit_status\"\n");
+        script.push_str("    exit 0\n");
+        script.push_str("    ;;\n");
+        script.push_str("  2??)\n");
+        if let Some(sid) = requested_sid {
+            let escaped_sid = shell_escape_single(&sid);
+            script.push_str(&format!(
+                "    case \"$exploit_headers\" in\n      *'={escaped_sid}'*)\n        echo \"FAIL: session fixation still reproduced — server echoed caller-selected session id (HTTP $exploit_status)\"\n        exit 1\n        ;;\n      *)\n        echo \"PASS: server rotated session id on login (caller-selected id not echoed, HTTP $exploit_status)\"\n        exit 0\n        ;;\n    esac\n"
+            ));
+        } else {
+            script.push_str("    echo \"FAIL: session fixation login still succeeds with HTTP $exploit_status\"\n");
+            script.push_str("    exit 1\n");
+        }
+        script.push_str("    ;;\n");
+        script.push_str("  *)\n");
+        script.push_str("    echo \"INCONCLUSIVE: unexpected exploit HTTP status $exploit_status\"\n");
+        script.push_str("    exit 3\n");
+        script.push_str("    ;;\n");
+        script.push_str("esac\n");
+    } else {
+        script.push_str("leak_present=0\n");
+        for marker in &markers {
+            script.push_str(&format!(
+                "case \"$exploit_body\" in *'{}'*) leak_present=1 ;; esac\n",
+                shell_escape_single(marker)
+            ));
+        }
+        script.push('\n');
+        script.push_str("case \"$exploit_status\" in\n");
+        script.push_str("  400|401|403|404|409|422)\n");
+        script.push_str("    echo \"PASS: exploit request denied with HTTP $exploit_status\"\n");
+        script.push_str("    exit 0\n");
+        script.push_str("    ;;\n");
+        script.push_str("  2??)\n");
+        if markers.is_empty() {
+            script.push_str("    echo \"FAIL: exploit request still succeeds with HTTP $exploit_status (no body markers recorded)\"\n");
+            script.push_str("    exit 1\n");
+        } else {
+            script.push_str("    if [ \"$leak_present\" = \"1\" ]; then\n");
+            script.push_str("      echo \"FAIL: exploit still succeeds and victim data markers are still present (HTTP $exploit_status)\"\n");
+            script.push_str("      exit 1\n");
+            script.push_str("    fi\n");
+            script.push_str("    echo \"PASS: exploit request returns HTTP $exploit_status but no victim data markers leak\"\n");
+            script.push_str("    exit 0\n");
+        }
+        script.push_str("    ;;\n");
+        script.push_str("  *)\n");
+        script.push_str("    echo \"INCONCLUSIVE: unexpected exploit HTTP status $exploit_status\"\n");
+        script.push_str("    exit 3\n");
+        script.push_str("    ;;\n");
+        script.push_str("esac\n");
+    }
+
+    let script_id = regression_script_id(finding);
+    let script_path = regressions_dir.join(format!("{script_id}.sh"));
+    if let Ok(meta) = fs::symlink_metadata(&script_path) {
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "Refusing to overwrite symlinked regression script"
+        );
+    }
+    fs::write(&script_path, script).context("Cannot write regression script")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = fs::metadata(&script_path)
+            .context("Cannot stat regression script")?
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms).context("Cannot chmod regression script")?;
+    }
+    Ok(script_path)
+}
+
+// Execute a generated regression artifact. Returns the script exit code and combined output.
+pub fn execute_regression_script(script_path: &Path) -> Result<(i32, String)> {
+    ensure!(
+        script_path.is_file() && !fs::symlink_metadata(script_path)?.file_type().is_symlink(),
+        "Regression script must be a real file"
+    );
+    let output = std::process::Command::new("bash")
+        .arg(script_path)
+        .output()
+        .or_else(|_| std::process::Command::new("sh").arg(script_path).output())
+        .context("Cannot execute regression script with bash/sh")?;
+    let code = output.status.code().unwrap_or(3);
+    let mut combined = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.trim().is_empty() {
+        combined.push_str(&stderr);
+    }
+    Ok((code, combined.trim().to_string()))
+}
+
 pub fn validate_retest_request(address: SocketAddr, request: &str) -> Result<()> {
     ensure!(
         address.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST) && address.port() != 0,
@@ -594,6 +1150,7 @@ mod tests {
                 role: EvidenceRole::Proof,
                 note: "Cross-user invoice read returned 200".to_string(),
             }],
+            chain_setup: Vec::new(),
             retest: Some(RetestTarget {
                 address,
                 owner_request,
@@ -662,6 +1219,7 @@ mod tests {
             severity: None,
             category: None,
             evidence_refs: Vec::new(),
+            chain_setup: Vec::new(),
             retest: Some(RetestTarget {
                 address,
                 owner_request,
@@ -692,6 +1250,169 @@ mod tests {
         let down_result = replay_finding(&finding)?;
         assert_eq!(down_result.verdict, RetestVerdict::Inconclusive);
         assert_eq!(down_result.state, "inconclusive");
+        Ok(())
+    }
+
+    #[test]
+    fn regression_script_escapes_shell_metacharacters_and_enforces_class_semantics() -> Result<()> {
+        let temp_root = std::env::temp_dir().join(format!("august-reg-sec-{}", std::process::id()));
+        if temp_root.exists() {
+            fs::remove_dir_all(&temp_root)?;
+        }
+        fs::create_dir_all(&temp_root)?;
+
+        // 1. Shell-injection test: malicious $(...) and backticks in URL path must never execute.
+        let canary = temp_root.join("shell-injection-canary");
+        let injected_path = format!(
+            "/search?q=$(touch {})&x=`touch {}`",
+            canary.display(),
+            canary.display()
+        );
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let address = listener.local_addr()?;
+        let finding = Finding {
+            title: "Shell escaping check".to_string(),
+            request: format!(
+                "GET {injected_path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+            ),
+            response: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_string(),
+            source: "app.py".to_string(),
+            line: 1,
+            severity: Some("high".to_string()),
+            category: Some("ssrf_redirect_hop".to_string()),
+            evidence_refs: Vec::new(),
+            chain_setup: Vec::new(),
+            retest: None,
+        };
+        let script_path = write_regression_script(&temp_root, &finding)?;
+        let server = std::thread::spawn(move || -> Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            let mut buf = Vec::new();
+            while !buf.ends_with(b"\r\n\r\n") {
+                let mut byte = [0_u8; 1];
+                stream.read_exact(&mut byte)?;
+                buf.push(byte[0]);
+            }
+            stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 7\r\nConnection: close\r\n\r\nblocked")?;
+            Ok(())
+        });
+        let (code, output) = execute_regression_script(&script_path)?;
+        server.join().expect("server thread panicked")?;
+        assert!(!canary.exists(), "Shell metacharacters in URL must never execute");
+        assert_eq!(code, 0, "HTTP 400 must pass SSRF regression: {output}");
+
+        // 2. Dead target on race_double_spend must return exit 3 (inconclusive), never exit 0 (PASS).
+        let closed_listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let dead_addr = closed_listener.local_addr()?;
+        drop(closed_listener);
+        let race_finding = Finding {
+            title: "Race dead target check".to_string(),
+            request: format!(
+                "POST /wallet/withdraw HTTP/1.1\r\nHost: {dead_addr}\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{{\"amount\":100}}"
+            ),
+            response: "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}".to_string(),
+            source: "app.py".to_string(),
+            line: 10,
+            severity: Some("critical".to_string()),
+            category: Some("race_double_spend".to_string()),
+            evidence_refs: Vec::new(),
+            chain_setup: Vec::new(),
+            retest: None,
+        };
+        let race_script = write_regression_script(&temp_root, &race_finding)?;
+        let (race_code, race_out) = execute_regression_script(&race_script)?;
+        assert_eq!(race_code, 3, "Unreachable race target must be inconclusive, not PASS: {race_out}");
+
+        // 3. session_fixation: echoes sid -> FAIL (1); rotates sid on 200 -> PASS (0).
+        let sf_listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let sf_addr = sf_listener.local_addr()?;
+        let sf_body = r#"{"user":"alice","session_id":"augustsess999999"}"#;
+        let sf_finding = Finding {
+            title: "Session fixation check".to_string(),
+            request: format!(
+                "POST /session/login HTTP/1.1\r\nHost: {sf_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sf_body}",
+                sf_body.len()
+            ),
+            response: "HTTP/1.1 200 OK\r\nSet-Cookie: sid=augustsess999999\r\nContent-Length: 2\r\n\r\n{}".to_string(),
+            source: "app.py".to_string(),
+            line: 20,
+            severity: Some("high".to_string()),
+            category: Some("session_fixation".to_string()),
+            evidence_refs: Vec::new(),
+            chain_setup: Vec::new(),
+            retest: None,
+        };
+        let sf_script = write_regression_script(&temp_root, &sf_finding)?;
+        let sf_server = std::thread::spawn(move || -> Result<()> {
+            for turn in 0..2 {
+                let (mut stream, _) = sf_listener.accept()?;
+                let mut buf = Vec::new();
+                while !buf.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0_u8; 1];
+                    stream.read_exact(&mut byte)?;
+                    buf.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0_u8; len];
+                stream.read_exact(&mut body)?;
+                let resp = if turn == 0 {
+                    "HTTP/1.1 200 OK\r\nSet-Cookie: ultra_session=augustsess999999; HttpOnly\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                } else {
+                    "HTTP/1.1 200 OK\r\nSet-Cookie: ultra_session=rotated-fresh-random-id; HttpOnly\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                };
+                stream.write_all(resp.as_bytes())?;
+            }
+            Ok(())
+        });
+        let (vuln_code, vuln_out) = execute_regression_script(&sf_script)?;
+        let (fixed_code, fixed_out) = execute_regression_script(&sf_script)?;
+        sf_server.join().expect("sf server panicked")?;
+        assert_eq!(vuln_code, 1, "Echoed sid must fail regression: {vuln_out}");
+        assert_eq!(fixed_code, 0, "Rotated sid on 200 must pass regression: {fixed_out}");
+
+        // 4. cookie_csrf ignores body markers: 200 with a different JSON body still FAILs (1).
+        let csrf_listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let csrf_addr = csrf_listener.local_addr()?;
+        let csrf_finding = Finding {
+            title: "Cookie CSRF check".to_string(),
+            request: format!(
+                "POST /account/email HTTP/1.1\r\nHost: {csrf_addr}\r\nCookie: sid=abc\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            ),
+            response: "HTTP/1.1 200 OK\r\nContent-Length: 24\r\n\r\n{\"csrf\":\"not-required\"}".to_string(),
+            source: "app.py".to_string(),
+            line: 30,
+            severity: Some("high".to_string()),
+            category: Some("cookie_csrf".to_string()),
+            evidence_refs: Vec::new(),
+            chain_setup: Vec::new(),
+            retest: None,
+        };
+        let csrf_script = write_regression_script(&temp_root, &csrf_finding)?;
+        let csrf_server = std::thread::spawn(move || -> Result<()> {
+            let (mut stream, _) = csrf_listener.accept()?;
+            let mut buf = Vec::new();
+            while !buf.ends_with(b"\r\n\r\n") {
+                let mut byte = [0_u8; 1];
+                stream.read_exact(&mut byte)?;
+                buf.push(byte[0]);
+            }
+            let mut body = [0_u8; 2];
+            let _ = stream.read_exact(&mut body);
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")?;
+            Ok(())
+        });
+        let (csrf_code, csrf_out) = execute_regression_script(&csrf_script)?;
+        csrf_server.join().expect("csrf server panicked")?;
+        assert_eq!(csrf_code, 1, "Cookie CSRF 200 without marker text must still FAIL: {csrf_out}");
+
+        fs::remove_dir_all(&temp_root)?;
         Ok(())
     }
 }

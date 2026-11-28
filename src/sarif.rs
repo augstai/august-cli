@@ -184,6 +184,7 @@ mod tests {
             severity: Some("high".to_string()),
             category: Some("bola".to_string()),
             evidence_refs: Vec::new(),
+            chain_setup: Vec::new(),
             retest: None,
         }];
         let mut surface = RepoSurface::default();

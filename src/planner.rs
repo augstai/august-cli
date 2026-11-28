@@ -78,6 +78,16 @@ pub struct MultiAgentOutcome {
     pub summary: String,
     pub report_path: PathBuf,
     pub db_path: PathBuf,
+    pub hypotheses_total: usize,
+    pub hypotheses_open: usize,
+    pub hypotheses_testing: usize,
+    pub hypotheses_verified: usize,
+    pub hypotheses_refuted: usize,
+    pub hypotheses_pivot: usize,
+    pub coverage_pct: f64,
+    pub insufficient_coverage: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regression_scripts: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -462,13 +472,48 @@ pub fn run_multi_agent_attack(
         compactions,
     )?;
 
+    // Hypothesis coverage accounting: reporters and workers must not be able to exit cleanly
+    // with zero evidence while high-confidence hypotheses remain unresolved.
+    let hyps = db.list_hypotheses(&session_id, None).unwrap_or_default();
+    let hypotheses_total = hyps.len();
+    let hypotheses_open = hyps.iter().filter(|h| h.state == "OPEN").count();
+    let hypotheses_testing = hyps.iter().filter(|h| h.state == "TESTING").count();
+    let hypotheses_verified = hyps.iter().filter(|h| h.state == "VERIFIED").count();
+    let hypotheses_refuted = hyps.iter().filter(|h| h.state == "REFUTED").count();
+    let hypotheses_pivot = hyps.iter().filter(|h| h.state == "PIVOT").count();
+    let resolved = hypotheses_verified + hypotheses_refuted + hypotheses_pivot;
+    let unresolved = hypotheses_open + hypotheses_testing;
+    let coverage_pct = if resolved + unresolved > 0 {
+        (resolved as f64) / ((resolved + unresolved) as f64) * 100.0
+    } else {
+        100.0
+    };
+    let no_hypothesis_progress = reporter.findings.is_empty() && resolved == 0;
+    let insufficient_coverage = unresolved > 0 && no_hypothesis_progress;
+
+    // Generate executable regression artifacts for every reporter-verified finding.
+    let mut regression_scripts = Vec::new();
+    for finding in &reporter.findings {
+        if let Ok(script_path) = crate::finding::write_regression_script(&canonical_root, finding) {
+            regression_scripts.push(script_path);
+        }
+    }
+
     let final_summary = format!(
-        "{}\nVerified findings: {} | Permission anomalies: {} | Probes: {} | Guard denials: {}",
+        "{}\nVerified findings: {} | Permission anomalies: {} | Probes: {} | Guard denials: {} | Hypothesis coverage: {:.0}% ({}/{} resolved{})",
         worker_summary_text,
         reporter.verified_count,
         reporter.perm_anomalies,
         probes_executed,
-        guard_denials
+        guard_denials,
+        coverage_pct,
+        resolved,
+        resolved + unresolved,
+        if insufficient_coverage {
+            " · INSUFFICIENT: zero evidence with unresolved hypotheses"
+        } else {
+            ""
+        }
     );
     let _ = db.update_node_state(goal_node_id, "done", None);
     db.update_session_status(&session_id, "completed", Some(&final_summary))?;
@@ -491,6 +536,15 @@ pub fn run_multi_agent_attack(
         summary: final_summary,
         report_path: reporter.report_path,
         db_path,
+        hypotheses_total,
+        hypotheses_open,
+        hypotheses_testing,
+        hypotheses_verified,
+        hypotheses_refuted,
+        hypotheses_pivot,
+        coverage_pct,
+        insufficient_coverage,
+        regression_scripts,
     })
 }
 
@@ -1368,13 +1422,47 @@ STRICT RULES:\n\
                     }
                     "record_finding" => handle_record_finding(ctx, worker_id, intent.id, &args),
                     "finish_intent" => {
-                        final_summary = args
-                            .get("summary")
-                            .and_then(Value::as_str)
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty());
-                        finished_cleanly = true;
-                        json!({ "ok": true, "intent_id": intent.id, "status": "done" })
+                        // Hypothesis coverage gate: a worker may not complete with zero evidence
+                        // while high-confidence hypotheses remain unresolved. It must either test
+                        // them (http_probe/perm_matrix_probe) and transition to VERIFIED/REFUTED
+                        // with real tx_ids, or PIVOT with a child hypothesis.
+                        let hyps = ctx
+                            .db
+                            .list_hypotheses(&ctx.session_id, None)
+                            .unwrap_or_default();
+                        let unresolved = hyps
+                            .iter()
+                            .filter(|h| matches!(h.state.as_str(), "OPEN" | "TESTING"))
+                            .count();
+                        let resolved = hyps
+                            .iter()
+                            .filter(|h| matches!(h.state.as_str(), "VERIFIED" | "REFUTED" | "PIVOT"))
+                            .count();
+                        let traffic = ctx.db.traffic_count(&ctx.session_id).unwrap_or(0);
+                        let findings_logged = ctx
+                            .db
+                            .list_findings(&ctx.session_id)
+                            .map(|f| f.len())
+                            .unwrap_or(0);
+                        let no_hypothesis_progress = findings_logged == 0 && resolved == 0;
+                        if unresolved > 0 && no_hypothesis_progress {
+                            json!({
+                                "ok": false,
+                                "error": "finish_rejected_insufficient_hypothesis_coverage",
+                                "hypotheses_unresolved": unresolved,
+                                "hypotheses_resolved": resolved,
+                                "traffic_probes": traffic,
+                                "guidance": "Cannot finish while hypotheses remain OPEN/TESTING with zero resolved hypotheses or verified findings. Claim one with claim_hypothesis, probe it with http_probe/perm_matrix_probe, then transition_hypothesis to VERIFIED or REFUTED bound to real tx_ids (or pivot_hypothesis) before calling finish_intent again."
+                            })
+                        } else {
+                            final_summary = args
+                                .get("summary")
+                                .and_then(Value::as_str)
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            finished_cleanly = true;
+                            json!({ "ok": true, "intent_id": intent.id, "status": "done" })
+                        }
                     }
                     _ => json!({ "ok": false, "error": format!("Unsupported tool '{tool_name}'") }),
                 },
@@ -2390,6 +2478,7 @@ fn handle_record_finding(
         severity: Some(severity.clone()),
         category: Some(category.clone()),
         evidence_refs: ordered_refs.clone(),
+        chain_setup: Vec::new(),
         retest,
     };
 
@@ -2546,6 +2635,7 @@ pub fn run_reporter(
                 severity: Some(row.severity.clone()),
                 category: Some(row.category.clone()),
                 evidence_refs: Vec::new(),
+                chain_setup: Vec::new(),
                 retest: None,
             }
         });

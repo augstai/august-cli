@@ -1154,10 +1154,67 @@ fn run() -> Result<ExitCode> {
             }
 
             let recorded = load_finding(&project_root)?;
-            let result = replay_finding(&recorded.finding)?;
+
+            // Execute the generated executable regression artifact FIRST when present so stateful
+            // targets (wallets, one-shot webhooks, ephemeral cursors) are not mutated beforehand
+            // by a raw single-request replay. Fall back to raw replay only if no script exists.
+            let mut regression_script_path: Option<std::path::PathBuf> = None;
+            let mut regression_script_output: Option<String> = None;
+            let mut verdict_source = "raw_replay";
+            let script_id = august_cli::finding::regression_script_id(&recorded.finding);
+            let candidate = recorded
+                .root
+                .join(".august-cyber")
+                .join("regressions")
+                .join(format!("{script_id}.sh"));
+            let result = if candidate.is_file()
+                && let Ok((code, output)) = august_cli::finding::execute_regression_script(&candidate)
+            {
+                let v = match code {
+                    0 => RetestVerdict::Blocked,
+                    1 => RetestVerdict::StillExposed,
+                    _ => RetestVerdict::Inconclusive,
+                };
+                regression_script_path = Some(candidate);
+                regression_script_output = Some(output.clone());
+                verdict_source = "regression_script";
+                august_cli::finding::RetestResult {
+                    verdict: v,
+                    state: v.canonical_state(),
+                    reason: match code {
+                        0 => "regression_script_passed",
+                        1 => "regression_script_reproduced",
+                        2 => "regression_script_owner_control_failed",
+                        _ => "regression_script_inconclusive",
+                    }
+                    .to_string(),
+                    summary: v.label(),
+                    cross_user_status: None,
+                    owner_status: None,
+                    response: output,
+                    owner_response: String::new(),
+                }
+            } else {
+                replay_finding(&recorded.finding)?
+            };
 
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&result)?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "verdict": result.verdict,
+                        "state": result.state,
+                        "reason": result.reason,
+                        "summary": result.summary,
+                        "cross_user_status": result.cross_user_status,
+                        "owner_status": result.owner_status,
+                        "response": result.response,
+                        "owner_response": result.owner_response,
+                        "verdict_source": verdict_source,
+                        "regression_script": regression_script_path,
+                        "regression_script_output": regression_script_output,
+                    }))?
+                );
             } else {
                 let badge = match result.verdict {
                     RetestVerdict::Blocked => style.ok("[PASS · BLOCKED]"),
@@ -1166,6 +1223,14 @@ fn run() -> Result<ExitCode> {
                 };
                 println!("\n   {} {}", badge, style.bright(&recorded.finding.title));
                 println!("   Verdict       {}", result.summary);
+                if let Some(path) = &regression_script_path {
+                    println!("   Regression    {} ({})", path.display(), verdict_source);
+                    if let Some(output) = &regression_script_output
+                        && !output.is_empty()
+                    {
+                        println!("   Script output {}", output.lines().next().unwrap_or_default());
+                    }
+                }
                 println!(
                     "   Cross-user    {}",
                     result.response.lines().next().unwrap_or_default()
@@ -1345,6 +1410,8 @@ fn run() -> Result<ExitCode> {
                         println!("{}", serde_json::to_string_pretty(&doc)?);
                         return Ok(if outcome.exposed {
                             ExitCode::from(2)
+                        } else if outcome.insufficient_coverage {
+                            ExitCode::from(4)
                         } else {
                             ExitCode::SUCCESS
                         });
@@ -1356,6 +1423,8 @@ fn run() -> Result<ExitCode> {
                 } else {
                     let badge = if outcome.exposed {
                         style.danger("[EXPOSED]")
+                    } else if outcome.insufficient_coverage {
+                        style.warn("[INSUFFICIENT COVERAGE]")
                     } else {
                         style.ok("[CLEAN]")
                     };
@@ -1371,6 +1440,16 @@ fn run() -> Result<ExitCode> {
                         outcome.guard_denials,
                         outcome.compactions
                     );
+                    println!(
+                        "   Hypotheses    {} total · {} open · {} testing · {} verified · {} refuted · {} pivot · coverage {:.0}%",
+                        outcome.hypotheses_total,
+                        outcome.hypotheses_open,
+                        outcome.hypotheses_testing,
+                        outcome.hypotheses_verified,
+                        outcome.hypotheses_refuted,
+                        outcome.hypotheses_pivot,
+                        outcome.coverage_pct
+                    );
                     for f in &outcome.findings {
                         println!(
                             "     · [{}] {} ({} traffic ref(s))",
@@ -1379,6 +1458,9 @@ fn run() -> Result<ExitCode> {
                             f.evidence_refs.len()
                         );
                     }
+                    if !outcome.regression_scripts.is_empty() {
+                        println!("   Regressions   {} executable script(s) in .august-cyber/regressions/", outcome.regression_scripts.len());
+                    }
                     println!("   Report        {}", outcome.report_path.display());
                     println!("   Session DB    {}", outcome.db_path.display());
                     println!("   Inspect CLI   august session status --session {}", outcome.session_id);
@@ -1386,6 +1468,8 @@ fn run() -> Result<ExitCode> {
                 }
                 return Ok(if outcome.exposed {
                     ExitCode::from(2)
+                } else if outcome.insufficient_coverage {
+                    ExitCode::from(4)
                 } else {
                     ExitCode::SUCCESS
                 });
