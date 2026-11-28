@@ -1,6 +1,10 @@
 # August Cyber CLI (`august`)
 
-Single-binary Rust defensive security CLI from [August Cyber](https://august.so) for multi-framework API/GraphQL/MCP attack-surface discovery, deterministic cross-account authorization (BOLA/IDOR) and SSRF testing, BYOK autonomous assessments, auto-patching with byte-exact retest, and SARIF 2.1.0 CI pull-request gates.
+**A hacking box that can only hack you.**
+
+August (`v0.6.0`, Apache-2.0) is an open-source offensive security CLI written in Rust. Point it at a codebase and a running target: it maps your APIs, GraphQL endpoints, and MCP servers, runs real exploit chains (auth bypasses, cross-tenant leaks, SSRF, SQLi, CSRF, race conditions, webhook replay), writes the minimal code fix, and locks in an executable curl regression test.
+
+Run it locally for free (`--offline` or bring your own OpenAI, Anthropic, OpenRouter, Gemini, or Ollama key), or launch a free isolated cloud sandbox at [august.so](https://august.so) locked strictly to domains you prove you own.
 
 ## Install
 
@@ -22,12 +26,12 @@ Upgrade anytime with `august upgrade` (or `august upgrade --check`).
 
 ## Core Capabilities
 
-- **Multi-framework route & GraphQL discovery (`august routes`)**: NestJS + GraphQL (`@Controller`, `@Get/@Post`, `@Query/@Mutation`), Django + DRF (`urls.py`, `include()`, `ViewSet.as_view`), Flask & `flask-restx` (`methods=[...]`, `Resource` classes, `<param>` converters), FastAPI, Fastify/Express (with cross-file mount-prefix composition & route config constants), Next.js App & Pages Router, Go, Rust, SQL RLS policies, and static MCP tool schemas.
-- **Sibling-route RBAC outlier detection & high-signal sink leads**: Automatically ranks routes missing auth/admin guards enforced by sibling routes, plus detects real vulnerability classes (`[oauth-callback-csrf]`, `[cors-prefix-bypass]`, `[unencoded-url-path]`, `[negative-readonly-guard]`, `[explain-analyze-parser]`).
-- **Deterministic loopback offense & CI gate (`august attack --offline`, `august ci --offline`)**: Probes cross-account BOLA/IDOR, unauthenticated data exposure, and loopback SSRF with an anonymous baseline check (prevents public `/health` false positives) and exits `2` on confirmed exposure.
-- **Bring Your Own Model (BYOK)**: Plug in `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` (native Messages API), `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, local `OLLAMA_HOST` (`--provider ollama`), or `AUGUST_API_KEY` (August CyberCART) for multi-agent testing (`august attack --agent`) and closed-loop patching (`august fix --apply --verify`).
-- **Native SARIF 2.1.0 (`--sarif` / `--format sarif`)**: Upload directly to GitHub Code Scanning.
-- **Editor & Agent MCP (`august mcp`)**: Stdio JSON-RPC 2.0 server for Cursor, Claude Code, VS Code, Zed, and Devin.
+- **Polyglot attack-surface discovery (`august routes`)**: Maps routes, mount prefixes, and auth guards across NestJS + GraphQL, Django + DRF, Flask & `flask-restx`, FastAPI, Fastify/Express (including nested `register` chains), Next.js App & Pages Router, tRPC, Go (`gin`/`chi`), Rust (`axum`), Ruby on Rails (`routes.rb`), Java/Kotlin Spring Boot, Cloudflare Durable Object `fetch` routers, SQL RLS policies, and static MCP tool schemas.
+- **Chained multi-step exploit engine (`august attack --offline`, `august ci --offline`)**: Proves real vulnerabilities against running targets with class-specific verification and strict victim-leak guards: cross-account BOLA/IDOR, chained opaque-cursor BOLA, session fixation, cookie CSRF, concurrent race/double-spend, SQLi error/boolean differential, HMAC webhook replay, path traversal, JWT `alg: none`, mass assignment, and direct + redirect-hop SSRF. Exits `2` on confirmed exposure.
+- **Executable regression scripts & three-state retest (`august retest`)**: Generates shell-safe `.august-cyber/regressions/<category>-<hash>.sh` curl regression tests with precursor chain setup and post-fix assertions, wired directly into `august retest` (`blocked` / `still_exposed` / `inconclusive`).
+- **Bring Your Own Model (BYOK) & hypothesis coverage gate**: Plug in `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, local `OLLAMA_HOST` (`--provider ollama`), or `AUGUST_API_KEY` (August CyberCART) for multi-agent assessments (`august attack --agent`) with persistent `SessionDb` hypothesis tracking (`OPEN -> TESTING -> VERIFIED/REFUTED/PIVOT`), coverage enforcement (exits `4` on zero-evidence early exit), and closed-loop patching (`august fix --apply --verify`).
+- **Scope-locked cloud sandboxes (`august.so`)**: Run `august` inside an isolated Cloudflare microVM whose outbound traffic is hard-locked at the network layer to domains you prove you own (DNS TXT or `/.well-known/august-verify.txt`), with SHA-256 hash-chained evidence logs.
+- **Native SARIF 2.1.0 & 20-tool MCP (`august mcp`)**: Upload SARIF directly to GitHub Code Scanning, or connect `august mcp` over stdio JSON-RPC 2.0 to Cursor, Claude Code, VS Code, Zed, and Devin.
 
 ## Quickstart
 

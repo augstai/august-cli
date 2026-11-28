@@ -1,6 +1,10 @@
 # `@augustcyber/cli`
 
-Native Rust defensive security CLI from [August Cyber](https://august.so) for multi-framework API/GraphQL/MCP attack-surface discovery, deterministic cross-account authorization (BOLA/IDOR) & SSRF testing, BYOK autonomous assessments, auto-patching with byte-exact retest, and SARIF 2.1.0 CI pull-request gates.
+**A hacking box that can only hack you.**
+
+August (`v0.6.0`, Apache-2.0) is an open-source offensive security CLI written in Rust. Point it at a codebase and a running target: it maps your APIs, GraphQL endpoints, and MCP servers, runs real exploit chains (auth bypasses, cross-tenant leaks, SSRF, SQLi, CSRF, race conditions, webhook replay), writes the minimal code fix, and locks in an executable curl regression test.
+
+Run it locally for free (`--offline` or bring your own OpenAI, Anthropic, OpenRouter, Gemini, or Ollama key), or launch a free isolated cloud sandbox at [august.so](https://august.so) locked strictly to domains you prove you own.
 
 ## Quickstart
 
