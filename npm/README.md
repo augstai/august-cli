@@ -63,9 +63,9 @@ Autonomous agent testing (`august attack --agent`) and auto-patching (`august fi
 ## Safety Invariants
 
 - Direct sockets are strictly loopback-locked (`127.0.0.1` / `::1`).
-- Non-loopback staging targets require explicit domain verification or a scope-locked August Sandbox.
+- Non-loopback staging targets require explicit domain verification or a domain-locked August Enclave.
 - Release tarballs are SHA-256 verified before extraction on install.
 
 ## License
 
-Apache-2.0 — see [LICENSE](https://github.com/augstai/august-cli/blob/main/LICENSE).
+Apache-2.0. See [LICENSE](https://github.com/augstai/august-cli/blob/main/LICENSE).

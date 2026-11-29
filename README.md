@@ -71,7 +71,7 @@ august fix --apply --verify
 ## Safety & Authorized Use
 
 - Direct sockets are strictly confined to loopback (`127.0.0.1` / `::1`).
-- Remote staging testing requires explicit domain ownership verification (`_august-verify.<domain>`) or an egress-locked August Sandbox.
+- Remote staging testing requires explicit domain ownership verification (`_august-verify.<domain>`) or an egress-locked August Enclave.
 - Only test applications you own or have explicit written authorization to assess.
 
 ## Security & Advisories
