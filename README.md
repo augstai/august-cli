@@ -2,6 +2,8 @@
 
 **A hacking box that can only hack you.**
 
+Live on [Product Hunt](https://www.producthunt.com/products/august-cyber) today · [Claim 100 free August Enclave cloud hours (no card)](https://august.so/console/sign-up)
+
 August (`v0.6.1`, Apache-2.0) is an open-source offensive security CLI written in Rust. Point it at a codebase and a running target: it maps your APIs, GraphQL endpoints, and MCP servers, runs real exploit chains (auth bypasses, cross-tenant leaks, SSRF, SQLi, CSRF, race conditions, webhook replay), writes the minimal code fix, and locks in an executable curl regression test.
 
 Run it locally for free (`--offline` or bring your own OpenAI, Anthropic, OpenRouter, Gemini, or Ollama key), or launch **August Enclave** at [august.so](https://august.so), our isolated cloud environment locked strictly to domains you prove you own.
