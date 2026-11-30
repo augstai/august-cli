@@ -14,9 +14,10 @@ use crate::{
     auth::Credentials,
     discovery::{DiscoveredRoute, changed_files_since, discover_surface},
     finding::{
-        Finding, RetestResult, RetestTarget, RetestVerdict, append_trajectory,
-        ensure_safe_august_dir, http_status, load_finding, replay_finding, replay_request,
-        save_finding, save_findings_list, validate_source, write_regression_script,
+        EvidenceRef, EvidenceRole, Finding, RetestResult, RetestTarget, RetestVerdict,
+        append_trajectory, ensure_safe_august_dir, http_status, load_finding,
+        redact_wire_credentials, replay_finding, replay_request, save_finding, save_findings_list,
+        validate_source, write_regression_script,
     },
     sandbox::{create_sandbox, probe_https_via_sandbox, stop_sandbox},
 };
@@ -796,6 +797,97 @@ fn extract_json_string_field(body: &str, key: &str) -> Option<String> {
     None
 }
 
+fn extract_json_bool_field(body: &str, key: &str) -> Option<bool> {
+    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+    if let Some(b) = parsed.get(key).and_then(serde_json::Value::as_bool) {
+        return Some(b);
+    }
+    if let Some(obj) = parsed.as_object() {
+        for v in obj.values() {
+            if let Some(b) = v.get(key).and_then(serde_json::Value::as_bool) {
+                return Some(b);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CleanupRollbackResult {
+    cleanup_failed: bool,
+    status: Option<u16>,
+    warning: Option<String>,
+}
+
+fn execute_verified_rollback(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    auth_header: Option<&str>,
+    payload: Option<&str>,
+    context_label: &str,
+) -> CleanupRollbackResult {
+    let response_result = build_wire_request(method, address, path, auth_header, payload)
+        .and_then(|req| replay_request(address, &req))
+        .map(|resp| {
+            let status = http_status(&resp);
+            (status, resp)
+        });
+
+    let outcome = match response_result {
+        Ok((Some(code @ 200..=299), _)) => CleanupRollbackResult {
+            cleanup_failed: false,
+            status: Some(code),
+            warning: None,
+        },
+        Ok((status, _)) => CleanupRollbackResult {
+            cleanup_failed: true,
+            status,
+            warning: Some(format!(
+                "cleanup_failed: rollback for {context_label} ({method} {path}) returned HTTP {}",
+                status.map_or_else(|| "none".to_string(), |s| s.to_string())
+            )),
+        },
+        Err(err) => CleanupRollbackResult {
+            cleanup_failed: true,
+            status: None,
+            warning: Some(format!(
+                "cleanup_failed: rollback for {context_label} ({method} {path}) errored: {err}"
+            )),
+        },
+    };
+
+    if outcome.cleanup_failed
+        && let Some(warn) = &outcome.warning
+    {
+        eprintln!(
+            "august: WARNING: {warn} — manual verification of staging account/resource state required!"
+        );
+    }
+    outcome
+}
+
+fn build_mass_assignment_rollback_payload(
+    baseline_role: &str,
+    baseline_is_admin: Option<bool>,
+    baseline_is_admin_camel: Option<bool>,
+) -> String {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "role".to_string(),
+        serde_json::Value::String(baseline_role.to_string()),
+    );
+    map.insert(
+        "is_admin".to_string(),
+        serde_json::Value::Bool(baseline_is_admin.unwrap_or(false)),
+    );
+    map.insert(
+        "isAdmin".to_string(),
+        serde_json::Value::Bool(baseline_is_admin_camel.unwrap_or(false)),
+    );
+    serde_json::Value::Object(map).to_string()
+}
+
 fn try_graphql_bola_oracle(
     address: SocketAddr,
     candidate: &DiscoveredRoute,
@@ -912,7 +1004,8 @@ fn try_graphql_bola_oracle(
                     _ => data_str.contains(probe_marker),
                 };
 
-                // Restore original document body if we mutated it
+                // Restore original document body if we mutated it and verify rollback succeeded
+                let mut evidence_refs = Vec::new();
                 if *is_mutation
                     && let Some(orig) = &original_body
                 {
@@ -921,14 +1014,20 @@ fn try_graphql_bola_oracle(
                         "variables": { "id": doc_id, "body": orig }
                     })
                     .to_string();
-                    if let Ok(restore_req) = build_wire_request(
-                        "POST",
+                    let rb = execute_verified_rollback(
                         address,
+                        "POST",
                         &candidate.probe_path,
                         Some(actor_b_header),
                         Some(&restore_payload),
-                    ) {
-                        let _ = replay_request(address, &restore_req);
+                        &format!("GraphQL mutation {op_name} on doc {doc_id}"),
+                    );
+                    if let Some(warn) = rb.warning {
+                        evidence_refs.push(EvidenceRef {
+                            tx_id: 0,
+                            role: EvidenceRole::Supporting,
+                            note: warn,
+                        });
                     }
                 }
 
@@ -948,7 +1047,7 @@ fn try_graphql_bola_oracle(
                         line: candidate.line,
                         severity: Some("high".to_string()),
                         category: Some("graphql_bola".to_string()),
-                        evidence_refs: Vec::new(),
+                        evidence_refs,
                         chain_setup: Vec::new(),
                         retest: Some(RetestTarget {
                             address,
@@ -1289,7 +1388,12 @@ fn try_mass_assignment_oracle(
 
     let baseline_role = extract_json_string_field(baseline_body, "role")
         .unwrap_or_else(|| "user".to_string());
-    if baseline_role.eq_ignore_ascii_case("admin") {
+    let baseline_is_admin = extract_json_bool_field(baseline_body, "is_admin");
+    let baseline_is_admin_camel = extract_json_bool_field(baseline_body, "isAdmin");
+    if baseline_role.eq_ignore_ascii_case("admin")
+        || baseline_is_admin == Some(true)
+        || baseline_is_admin_camel == Some(true)
+    {
         return Ok(None);
     }
 
@@ -1308,27 +1412,35 @@ fn try_mass_assignment_oracle(
     let new_role = extract_json_string_field(esc_body, "role").unwrap_or_default();
     let escalated = esc_status == Some(200)
         && (new_role.eq_ignore_ascii_case("admin")
+            || extract_json_bool_field(esc_body, "is_admin") == Some(true)
+            || extract_json_bool_field(esc_body, "isAdmin") == Some(true)
             || esc_body.contains("\"is_admin\":true")
             || esc_body.contains("\"is_admin\": true"));
 
-    // Always immediately roll back Actor A's role so subsequent authorization probes remain clean!
-    let rollback_payload = serde_json::json!({
-        "role": baseline_role,
-        "is_admin": false,
-        "isAdmin": false
-    })
-    .to_string();
-    if let Ok(rb_req) = build_wire_request(
-        &candidate.method,
+    // Always immediately roll back Actor A's baseline privilege fields and verify cleanup succeeded!
+    let rollback_payload = build_mass_assignment_rollback_payload(
+        &baseline_role,
+        baseline_is_admin,
+        baseline_is_admin_camel,
+    );
+    let rb = execute_verified_rollback(
         address,
+        &candidate.method,
         &self_path,
         Some(actor_a_header),
         Some(&rollback_payload),
-    ) {
-        let _ = replay_request(address, &rb_req);
-    }
+        "mass_assignment privilege escalation check",
+    );
 
     if escalated {
+        let mut evidence_refs = Vec::new();
+        if let Some(warn) = rb.warning {
+            evidence_refs.push(EvidenceRef {
+                tx_id: 0,
+                role: EvidenceRole::Supporting,
+                note: warn,
+            });
+        }
         let title = title_override.map(ToString::to_string).unwrap_or_else(|| {
             format!(
                 "Privilege escalation via mass assignment (role -> admin) on {} {self_path}",
@@ -1343,7 +1455,7 @@ fn try_mass_assignment_oracle(
             line: candidate.line,
             severity: Some("high".to_string()),
             category: Some("mass_assignment".to_string()),
-            evidence_refs: Vec::new(),
+            evidence_refs,
             chain_setup: Vec::new(),
             retest: Some(RetestTarget {
                 address,
@@ -2469,17 +2581,24 @@ fn probe_candidate_route(
             let cross_status = http_status(&cross_response);
             let cross_body = http_body(&cross_response).trim();
 
-            // Restore original body if we mutated owner's document
+            // Restore original body if we mutated owner's document and verify rollback succeeded
+            let mut evidence_refs = Vec::new();
             if let Some(orig) = &pre_get_body {
                 let restore_json = serde_json::json!({ "body": orig }).to_string();
-                if let Ok(restore_req) = build_wire_request(
-                    &candidate.method,
+                let rb = execute_verified_rollback(
                     address,
+                    &candidate.method,
                     &probe_path,
                     Some(actor_b_header),
                     Some(&restore_json),
-                ) {
-                    let _ = replay_request(address, &restore_req);
+                    "cross-account mutation BOLA check",
+                );
+                if let Some(warn) = rb.warning {
+                    evidence_refs.push(EvidenceRef {
+                        tx_id: 0,
+                        role: EvidenceRole::Supporting,
+                        note: warn,
+                    });
                 }
             }
 
@@ -2507,7 +2626,7 @@ fn probe_candidate_route(
                     line: candidate.line,
                     severity: Some("high".to_string()),
                     category: Some("bola_mutation".to_string()),
-                    evidence_refs: Vec::new(),
+                    evidence_refs,
                     chain_setup: Vec::new(),
                     retest: Some(RetestTarget {
                         address,
@@ -3135,6 +3254,21 @@ fn extract_json_object(raw: &str) -> Result<&str> {
     Ok(&raw[start..=end])
 }
 
+fn build_fix_user_prompt(finding: &Finding, prior_feedback: &str, window: &str) -> String {
+    let redacted_request = redact_wire_credentials(&finding.request);
+    let redacted_response = redact_wire_credentials(&finding.response);
+    format!(
+        "Finding: {}\nFile: {} (around line {})\n{}\nCaptured unauthorized request:\n{}\nCaptured unauthorized response:\n{}\n\nFile window:\n{}",
+        finding.title,
+        finding.source,
+        finding.line,
+        prior_feedback,
+        redacted_request,
+        redacted_response,
+        window
+    )
+}
+
 pub fn run_fix(
     root: &Path,
     credentials: &Credentials,
@@ -3162,16 +3296,7 @@ pub fn run_fix(
     let mut backup_path = None;
 
     for attempt in 1..=attempts_cap {
-        let user_prompt = format!(
-            "Finding: {}\nFile: {} (around line {})\n{}\nCaptured unauthorized request:\n{}\nCaptured unauthorized response:\n{}\n\nFile window:\n{}",
-            recorded.finding.title,
-            recorded.finding.source,
-            recorded.finding.line,
-            prior_feedback,
-            recorded.finding.request,
-            recorded.finding.response,
-            window
-        );
+        let user_prompt = build_fix_user_prompt(&recorded.finding, &prior_feedback, &window);
 
         let raw_reply =
             call_cybercart_completion(credentials, model, system_prompt, &user_prompt, 1200)?;
@@ -3477,4 +3602,215 @@ pub fn run_sandbox_attack(
         },
         regression_scripts: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    #[test]
+    fn fix_prompt_redacts_all_canary_credentials_while_keeping_http_and_code_context() {
+        let canary_bearer = "CANARY_BEARER_SECRET_999";
+        let canary_cookie = "CANARY_COOKIE_SECRET_888";
+        let canary_api_key = "CANARY_API_KEY_777";
+        let finding = Finding {
+            title: "Cross-account BOLA on GET /api/invoices/99".to_string(),
+            request: format!(
+                "GET /api/invoices/99 HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nAuthorization: Bearer {canary_bearer}\r\nCookie: sid={canary_cookie}\r\nX-API-Key: {canary_api_key}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+            ),
+            response: format!(
+                "HTTP/1.1 200 OK\r\nSet-Cookie: sid={canary_cookie}\r\nContent-Type: application/json\r\n\r\n{{\"invoice_id\":99,\"owner\":\"bob\",\"password\":\"{canary_bearer}\",\"api_key\":\"{canary_api_key}\"}}"
+            ),
+            source: "src/invoices.ts".to_string(),
+            line: 14,
+            severity: Some("high".to_string()),
+            category: Some("bola".to_string()),
+            evidence_refs: Vec::new(),
+            retest: None,
+            chain_setup: Vec::new(),
+        };
+
+        let prompt = build_fix_user_prompt(
+            &finding,
+            "",
+            "app.get('/api/invoices/:id', (req, res) => db.getInvoice(req.params.id));",
+        );
+
+        assert!(!prompt.contains(canary_bearer), "Bearer canary leaked in fix prompt:\n{prompt}");
+        assert!(!prompt.contains(canary_cookie), "Cookie canary leaked in fix prompt:\n{prompt}");
+        assert!(!prompt.contains(canary_api_key), "API key canary leaked in fix prompt:\n{prompt}");
+        assert!(prompt.contains("GET /api/invoices/99 HTTP/1.1"));
+        assert!(prompt.contains("HTTP/1.1 200 OK"));
+        assert!(prompt.contains("Authorization: [REDACTED]"));
+        assert!(prompt.contains("Cookie: [REDACTED]"));
+        assert!(prompt.contains("X-API-Key: [REDACTED]"));
+        assert!(prompt.contains("Set-Cookie: [REDACTED]"));
+        assert!(prompt.contains("Accept: application/json"));
+        assert!(prompt.contains("\"invoice_id\":99"));
+        assert!(prompt.contains("\"owner\":\"bob\""));
+        assert!(prompt.contains("\"password\":\"[REDACTED]\""));
+        assert!(prompt.contains("\"api_key\":\"[REDACTED]\""));
+    }
+
+    #[test]
+    fn verified_rollback_detects_non_2xx_and_transport_errors_and_mass_assignment_records_cleanup_failed() -> Result<()> {
+        // 1. Direct rollback check: 200 OK passes, 500 Internal Server Error flags cleanup_failed, closed port flags cleanup_failed
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let addr = listener.local_addr()?;
+        let server = std::thread::spawn(move || -> Result<()> {
+            for turn in 0..2 {
+                let (mut stream, _) = listener.accept()?;
+                let mut buf = Vec::new();
+                while !buf.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0_u8; 1];
+                    stream.read_exact(&mut byte)?;
+                    buf.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0_u8; len];
+                stream.read_exact(&mut body)?;
+                let resp = if turn == 0 {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                } else {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail"
+                };
+                stream.write_all(resp.as_bytes())?;
+            }
+            Ok(())
+        });
+
+        let ok_rb = execute_verified_rollback(
+            addr,
+            "PATCH",
+            "/api/profile/alice",
+            Some("X-User-Id: alice"),
+            Some(r#"{"role":"member","is_admin":false,"isAdmin":false}"#),
+            "test ok",
+        );
+        assert!(!ok_rb.cleanup_failed);
+        assert_eq!(ok_rb.status, Some(200));
+        assert!(ok_rb.warning.is_none());
+
+        let fail_rb = execute_verified_rollback(
+            addr,
+            "PATCH",
+            "/api/profile/alice",
+            Some("X-User-Id: alice"),
+            Some(r#"{"role":"member","is_admin":false,"isAdmin":false}"#),
+            "test 500",
+        );
+        server.join().expect("server thread panicked")?;
+        assert!(fail_rb.cleanup_failed);
+        assert_eq!(fail_rb.status, Some(500));
+        assert!(
+            fail_rb
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("cleanup_failed"))
+        );
+
+        let dead_listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let dead_addr = dead_listener.local_addr()?;
+        drop(dead_listener);
+        let err_rb = execute_verified_rollback(
+            dead_addr,
+            "PATCH",
+            "/api/profile/alice",
+            Some("X-User-Id: alice"),
+            Some(r#"{"role":"member"}"#),
+            "test unreachable",
+        );
+        assert!(err_rb.cleanup_failed);
+        assert_eq!(err_rb.status, None);
+        assert!(
+            err_rb
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("cleanup_failed"))
+        );
+
+        // 2. End-to-end mass assignment oracle: reads baseline fields, escalates, and records cleanup_failed when rollback fails
+        let ma_listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let ma_addr = ma_listener.local_addr()?;
+        let ma_server = std::thread::spawn(move || -> Result<String> {
+            let mut captured_rollback_body = String::new();
+            for turn in 0..3 {
+                let (mut stream, _) = ma_listener.accept()?;
+                let mut buf = Vec::new();
+                while !buf.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0_u8; 1];
+                    stream.read_exact(&mut byte)?;
+                    buf.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0_u8; len];
+                stream.read_exact(&mut body)?;
+                let body_str = String::from_utf8_lossy(&body).to_string();
+                let resp = match turn {
+                    0 => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 52\r\nConnection: close\r\n\r\n{\"role\":\"analyst\",\"is_admin\":false,\"isAdmin\":false}",
+                    1 => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 48\r\nConnection: close\r\n\r\n{\"role\":\"admin\",\"is_admin\":true,\"isAdmin\":true}",
+                    _ => {
+                        captured_rollback_body = body_str;
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\nrollback error"
+                    }
+                };
+                stream.write_all(resp.as_bytes())?;
+            }
+            Ok(captured_rollback_body)
+        });
+
+        let candidate = DiscoveredRoute {
+            method: "PATCH".to_string(),
+            pattern: "/api/users/:id".to_string(),
+            probe_path: "/api/users/alice".to_string(),
+            framework: "express",
+            source: "app.py".to_string(),
+            line: 10,
+            has_param: true,
+            has_auth_hint: true,
+            sibling_rbac_outlier: false,
+        };
+        let res = try_mass_assignment_oracle(ma_addr, &candidate, "X-User-Id: alice", None)?;
+        let rollback_body = ma_server.join().expect("ma server panicked")?;
+        let parsed_rb: serde_json::Value = serde_json::from_str(&rollback_body)?;
+        assert_eq!(parsed_rb["role"], "analyst");
+        assert_eq!(parsed_rb["is_admin"], false);
+        assert_eq!(parsed_rb["isAdmin"], false);
+
+        let (_, finding) = res.expect("mass assignment finding should be returned");
+        assert!(
+            finding
+                .evidence_refs
+                .iter()
+                .any(|e| e.note.contains("cleanup_failed")),
+            "Failed rollback must be recorded as cleanup_failed warning in evidence_refs"
+        );
+
+        // 3. Baseline rollback payload preserves true boolean values rather than hardcoding false
+        let preserved = build_mass_assignment_rollback_payload("editor", Some(true), Some(false));
+        let parsed_preserved: serde_json::Value = serde_json::from_str(&preserved)?;
+        assert_eq!(parsed_preserved["role"], "editor");
+        assert_eq!(parsed_preserved["is_admin"], true);
+        assert_eq!(parsed_preserved["isAdmin"], false);
+
+        Ok(())
+    }
 }

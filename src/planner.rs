@@ -22,8 +22,9 @@ use crate::{
     discovery::{RepoSurface, discover_surface},
     finding::{
         EvidenceRef, EvidenceRole, Finding, RetestTarget, RetestVerdict, append_trajectory,
-        ensure_safe_august_dir, load_finding, save_finding, save_findings_list,
-        validate_retest_request, validate_source,
+        ensure_safe_august_dir, load_finding, redact_headers_json_value, redact_headers_map,
+        redact_wire_credentials, save_finding, save_findings_list, validate_retest_request,
+        validate_source,
     },
     recon::{ReconReport, run_local_recon, run_remote_browser_recon},
     sandbox::{create_sandbox, exec_in_sandbox, stop_sandbox},
@@ -1980,8 +1981,8 @@ fn handle_http_probe(ctx: &SharedWorkerContext<'_>, worker_id: &str, args: &Valu
                 "tx_id": tx_id,
                 "status": rec.status,
                 "duration_ms": rec.duration_ms,
-                "headers": rec.response_headers,
-                "body_preview": rec.response_body_preview
+                "headers": redact_headers_map(&rec.response_headers),
+                "body_preview": redact_wire_credentials(&rec.response_body_preview)
             })
         }
         Err(err) => json!({ "ok": false, "error": err.to_string() }),
@@ -2090,7 +2091,7 @@ fn handle_perm_matrix_probe(
                     "status": rec.status,
                     "body_len": body_len,
                     "body_sha256": rec.response_sha256,
-                    "body_preview": truncate_utf8(&rec.response_body_preview, 400)
+                    "body_preview": truncate_utf8(&redact_wire_credentials(&rec.response_body_preview), 400)
                 }));
             }
             Err(err) => {
@@ -2184,7 +2185,7 @@ fn handle_traffic_search(ctx: &SharedWorkerContext<'_>, args: &Value) -> Value {
                         "path": r.path,
                         "status": r.status,
                         "duration_ms": r.duration_ms,
-                        "body_preview": truncate_utf8(&r.response_body, 300)
+                        "body_preview": truncate_utf8(&redact_wire_credentials(&r.response_body), 300)
                     })
                 })
                 .collect();
@@ -2199,20 +2200,25 @@ fn handle_traffic_get(ctx: &SharedWorkerContext<'_>, args: &Value) -> Value {
         return json!({ "ok": false, "error": "tx_id (integer) is required." });
     };
     match ctx.db.get_traffic(tx_id) {
-        Ok(Some(rec)) if rec.session_id == ctx.session_id => json!({
-            "ok": true,
-            "tx_id": rec.tx_id,
-            "source": rec.source,
-            "method": rec.method,
-            "host": rec.host,
-            "path": rec.path,
-            "status": rec.status,
-            "duration_ms": rec.duration_ms,
-            "request_wire": rec.request_wire,
-            "response_headers": serde_json::from_str::<Value>(&rec.response_headers_json).unwrap_or_else(|_| json!({})),
-            "response_body": truncate_utf8(&rec.response_body, MAX_RESPONSE_PREVIEW_BYTES),
-            "response_sha256": rec.response_sha256
-        }),
+        Ok(Some(rec)) if rec.session_id == ctx.session_id => {
+            let raw_headers = serde_json::from_str::<Value>(&rec.response_headers_json)
+                .unwrap_or_else(|_| json!({}));
+            let redacted_body = redact_wire_credentials(&rec.response_body);
+            json!({
+                "ok": true,
+                "tx_id": rec.tx_id,
+                "source": rec.source,
+                "method": rec.method,
+                "host": rec.host,
+                "path": rec.path,
+                "status": rec.status,
+                "duration_ms": rec.duration_ms,
+                "request_wire": redact_wire_credentials(&rec.request_wire),
+                "response_headers": redact_headers_json_value(&raw_headers),
+                "response_body": truncate_utf8(&redacted_body, MAX_RESPONSE_PREVIEW_BYTES),
+                "response_sha256": rec.response_sha256
+            })
+        }
         Ok(_) => json!({ "ok": false, "error": format!("tx_id={tx_id} not found in this session.") }),
         Err(err) => json!({ "ok": false, "error": err.to_string() }),
     }
@@ -3091,8 +3097,8 @@ STRICT RULES:\n\
                                     "status": rec.status,
                                     "waf_challenge_detected": waf,
                                     "duration_ms": rec.duration_ms,
-                                    "headers": rec.response_headers,
-                                    "body_preview": rec.response_body_preview
+                                    "headers": redact_headers_map(&rec.response_headers),
+                                    "body_preview": redact_wire_credentials(&rec.response_body_preview)
                                 })
                             }
                             Err(err) => {
@@ -3249,6 +3255,8 @@ fn load_retest_context(
             row.title, row.severity, row.category, row.source, row.line, row.summary, bound.len()
         );
         for (idx, (tx, role, note)) in bound.iter().enumerate() {
+            let redacted_req = redact_wire_credentials(tx.request_wire.trim());
+            let redacted_resp = redact_wire_credentials(&format_stored_wire_response(tx));
             ev.push_str(&format!(
                 "\n--- Evidence #{} [role={}] tx#{} ({} {} -> HTTP {}) ---\nNote: {}\nRequest:\n{}\nResponse:\n{}\n",
                 idx + 1,
@@ -3259,8 +3267,8 @@ fn load_retest_context(
                 tx.status
                     .map_or_else(|| "none".to_string(), |s| s.to_string()),
                 note,
-                tx.request_wire.trim(),
-                truncate_utf8(&format_stored_wire_response(tx), 1500)
+                redacted_req,
+                truncate_utf8(&redacted_resp, 1500)
             ));
         }
         return Ok((
@@ -3275,6 +3283,8 @@ fn load_retest_context(
     // Fallback to `.august-cyber/finding.json`
     let recorded = load_finding(canonical_root)?;
     let f = recorded.finding;
+    let redacted_req = redact_wire_credentials(f.request.trim());
+    let redacted_resp = redact_wire_credentials(&f.response);
     let mut ev = format!(
         "Title: {}\nSeverity: {} | Category: {}\nSource: {}:{}\n\nOriginal Exploit Request:\n{}\n\nOriginal Response:\n{}\n",
         f.title,
@@ -3282,14 +3292,14 @@ fn load_retest_context(
         f.category.as_deref().unwrap_or("unknown"),
         f.source,
         f.line,
-        f.request.trim(),
-        truncate_utf8(&f.response, 1500)
+        redacted_req,
+        truncate_utf8(&redacted_resp, 1500)
     );
     if let Some(rt) = &f.retest {
         ev.push_str(&format!(
             "\nOriginal Owner Positive-Control Request (target {}):\n{}\n",
             rt.address,
-            rt.owner_request.trim()
+            redact_wire_credentials(rt.owner_request.trim())
         ));
     }
     Ok((None, None, f.title.clone(), Some(f), ev))
@@ -4827,6 +4837,144 @@ mod tests {
         );
         assert_eq!(decision, GuardDecision::Allow);
         let _ = approver.join();
+        Ok(())
+    }
+
+    #[test]
+    fn planner_traffic_tools_and_retest_context_redact_canary_credentials() -> Result<()> {
+        let canary_bearer = "CANARY_BEARER_SECRET_999";
+        let canary_cookie = "CANARY_COOKIE_SECRET_888";
+        let canary_api_key = "CANARY_API_KEY_777";
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "august-planner-redact-{}",
+            std::process::id()
+        ));
+        if temp_root.exists() {
+            fs::remove_dir_all(&temp_root)?;
+        }
+        fs::create_dir_all(&temp_root)?;
+        fs::write(temp_root.join("app.py"), "# dummy route\n")?;
+
+        let db = SessionDb::open_in_memory()?;
+        let sid = db.create_session("http://127.0.0.1:8080", None, "test-model")?;
+        let mut resp_headers = BTreeMap::new();
+        resp_headers.insert("content-type".to_string(), "application/json".to_string());
+        resp_headers.insert("set-cookie".to_string(), format!("sid={canary_cookie}; HttpOnly"));
+        resp_headers.insert("x-auth-token".to_string(), canary_bearer.to_string());
+
+        let rec = TrafficRecord {
+            tx_id: 0,
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            method: "GET".to_string(),
+            path: "/api/orders/55".to_string(),
+            request_wire: format!(
+                "GET /api/orders/55 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nAuthorization: Bearer {canary_bearer}\r\nCookie: sid={canary_cookie}\r\nX-API-Key: {canary_api_key}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+            ),
+            status: Some(200),
+            response_headers: resp_headers,
+            response_body_preview: format!(
+                "{{\"order_id\":55,\"owner\":\"alice\",\"access_token\":\"{canary_bearer}\",\"api_key\":\"{canary_api_key}\"}}"
+            ),
+            response_sha256: "deadbeef".to_string(),
+            duration_ms: 5,
+        };
+        let tx_id = db.insert_traffic_record(&sid, "worker-1", "127.0.0.1:8080", &rec)?;
+
+        let creds = Credentials {
+            provider: crate::auth::LlmProvider::Cybercart,
+            api_key: "acrt_test_key_0123456789abcdef".to_string(),
+            api_base: "http://127.0.0.1:1/v1".to_string(),
+            default_model: None,
+            verified: true,
+            updated_at: "test".to_string(),
+            profiles: Default::default(),
+        };
+        let cfg = MultiAgentConfig {
+            target: AutonomousTarget::Loopback("127.0.0.1:8080".parse()?),
+            model: "test-model".to_string(),
+            workers: 1,
+            max_turns_per_worker: 2,
+            allow_writes: false,
+            interactive_approvals: false,
+            roles: BTreeMap::new(),
+            goal: None,
+            resume_session_id: None,
+            browser_recon_url: None,
+            browser_recon_token: None,
+        };
+        let ctx = SharedWorkerContext {
+            canonical_root: &temp_root,
+            creds: &creds,
+            cfg: &cfg,
+            db: db.clone(),
+            session_id: sid.clone(),
+            target_desc: "http://127.0.0.1:8080".to_string(),
+            target_host: "127.0.0.1:8080".to_string(),
+            sandbox_id: None,
+            surface: discover_surface(&temp_root, "1", None)?,
+            skills: Vec::new(),
+            max_turns_per_worker: 2,
+            approval_timeout: Duration::from_secs(1),
+            approval_poll: Duration::from_millis(10),
+            shared_recon: Mutex::new(None),
+            seen_findings: Mutex::new(BTreeSet::new()),
+            worker_summaries: Mutex::new(Vec::new()),
+            workers_active: AtomicUsize::new(0),
+            intents_completed: AtomicUsize::new(0),
+            probes_executed: AtomicUsize::new(0),
+            guard_denials: AtomicUsize::new(0),
+            compactions: AtomicUsize::new(0),
+        };
+
+        let got = handle_traffic_get(&ctx, &json!({ "tx_id": tx_id }));
+        let got_str = got.to_string();
+        let searched = handle_traffic_search(&ctx, &json!({ "path_substr": "/api/orders" }));
+        let searched_str = searched.to_string();
+
+        // Also test load_retest_context fallback with finding.json
+        let finding = Finding {
+            title: "Orders BOLA".to_string(),
+            request: rec.request_wire.clone(),
+            response: format!(
+                "HTTP/1.1 200 OK\r\nSet-Cookie: sid={canary_cookie}\r\nContent-Type: application/json\r\n\r\n{}",
+                rec.response_body_preview
+            ),
+            source: "app.py".to_string(),
+            line: 1,
+            severity: Some("high".to_string()),
+            category: Some("bola".to_string()),
+            evidence_refs: Vec::new(),
+            chain_setup: Vec::new(),
+            retest: Some(RetestTarget {
+                address: "127.0.0.1:8080".parse()?,
+                owner_request: format!(
+                    "GET /api/orders/55 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nAuthorization: Bearer {canary_bearer}\r\nConnection: close\r\n\r\n"
+                ),
+            }),
+        };
+        save_finding(&temp_root, &finding)?;
+        let empty_db = SessionDb::open_in_memory()?;
+        let (_, _, _, _, retest_evidence) = load_retest_context(&temp_root, &empty_db, None)?;
+
+        for payload in [&got_str, &searched_str, &retest_evidence] {
+            assert!(!payload.contains(canary_bearer), "Bearer canary leaked:\n{payload}");
+            assert!(!payload.contains(canary_cookie), "Cookie canary leaked:\n{payload}");
+            assert!(!payload.contains(canary_api_key), "API key canary leaked:\n{payload}");
+        }
+
+        // Verify structural HTTP info & non-secret JSON remain intact
+        assert_eq!(got["method"], "GET");
+        assert_eq!(got["path"], "/api/orders/55");
+        assert_eq!(got["status"], 200);
+        assert_eq!(got["response_headers"]["content-type"], "application/json");
+        assert_eq!(got["response_headers"]["set-cookie"], "[REDACTED]");
+        assert!(got["request_wire"].as_str().unwrap().contains("Authorization: [REDACTED]"));
+        assert!(got["request_wire"].as_str().unwrap().contains("Accept: application/json"));
+        assert!(got["response_body"].as_str().unwrap().contains("\"order_id\":55"));
+        assert!(got["response_body"].as_str().unwrap().contains("\"access_token\":\"[REDACTED]\""));
+
+        let _ = fs::remove_dir_all(&temp_root);
         Ok(())
     }
 }

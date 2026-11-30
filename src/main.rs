@@ -419,8 +419,8 @@ enum Commands {
 
     #[command(about = "Autonomously discover and probe routes locally (--address) or via cloud Sandbox (--sandbox)")]
     Attack {
-        #[arg(long, help = "Authorized loopback target socket (for example 127.0.0.1:47651)")]
-        address: Option<SocketAddr>,
+        #[arg(long, help = "Authorized loopback target socket (127.0.0.1:port, localhost:port, or [::1]:port)")]
+        address: Option<String>,
 
         #[arg(long, help = "Verified remote https:// staging URL to probe inside a scope-locked August Sandbox")]
         sandbox: Option<String>,
@@ -512,8 +512,8 @@ enum Commands {
 
     #[command(about = "Pull-request CI gate: attacks changed routes + replays findings, failing (exit 2) if exposed")]
     Ci {
-        #[arg(long, help = "Authorized loopback target socket (for example 127.0.0.1:47651)")]
-        address: SocketAddr,
+        #[arg(long, help = "Authorized loopback target socket (127.0.0.1:port, localhost:port, or [::1]:port)")]
+        address: String,
 
         #[arg(long, help = "Cross-account test header (for example 'X-Demo-User: 1001')")]
         actor_a: String,
@@ -563,8 +563,8 @@ enum Commands {
 
     #[command(about = "Run two-layer SPA & JS chunk endpoint recon or launch a scope-locked local recording proxy")]
     Recon {
-        #[arg(long, help = "Authorized loopback target socket (for example 127.0.0.1:3033)")]
-        address: SocketAddr,
+        #[arg(long, help = "Authorized loopback target socket (127.0.0.1:port, localhost:port, or [::1]:port)")]
+        address: String,
 
         #[arg(long, default_value_t = 10, help = "Maximum same-origin JS chunks to harvest (1..=16)")]
         max_chunks: usize,
@@ -1168,7 +1168,7 @@ fn run() -> Result<ExitCode> {
                 .join("regressions")
                 .join(format!("{script_id}.sh"));
             let result = if candidate.is_file()
-                && let Ok((code, output)) = august_cli::finding::execute_regression_script(&candidate)
+                && let Ok((code, output)) = august_cli::finding::execute_regression_script_for_finding(&candidate, &recorded.finding)
             {
                 let v = match code {
                     0 => RetestVerdict::Blocked,
@@ -1250,10 +1250,23 @@ fn run() -> Result<ExitCode> {
 
         Commands::Scan => {
             let (action_summary, imports) = run_local_scanners(&project_root)?;
+            let coverage = if imports.files_loaded == 0 {
+                "none"
+            } else {
+                "imported_artifacts_only"
+            };
+            let warning = if imports.files_loaded == 0 {
+                Some("No scanner artifacts found under .august-cyber/imports/. 'august scan' imports existing local scanner outputs and does not run active discovery or exploit probes. Run 'august routes --project .' or 'august attack --address 127.0.0.1:<port> --offline' for active checks.")
+            } else {
+                None
+            };
             if cli.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
+                        "mode": "import_only",
+                        "coverage": coverage,
+                        "warning": warning,
                         "summary": action_summary,
                         "files_loaded": imports.files_loaded,
                         "observations": imports.observations,
@@ -1261,12 +1274,16 @@ fn run() -> Result<ExitCode> {
                     }))?
                 );
             } else {
-                println!("\n   {} {}", style.ok("[SCAN]"), style.bright(&action_summary));
+                println!("\n   {} {}", style.ok("[SCAN · IMPORT ONLY]"), style.bright(&action_summary));
                 println!(
-                    "   Loaded {} observation(s) from {} scanner file(s).\n",
+                    "   Loaded {} observation(s) from {} scanner file(s).",
                     imports.observations.len(),
                     imports.files_loaded
                 );
+                if let Some(msg) = warning {
+                    println!("   {} {}", style.warn("[NO COVERAGE]"), msg);
+                }
+                println!();
                 for (idx, obs) in imports.observations.iter().enumerate() {
                     println!(
                         "   {:>3}. [{}] {} · {} · {} ({})",
@@ -1327,6 +1344,10 @@ fn run() -> Result<ExitCode> {
             title,
             offline,
         } => {
+            let validated_address = match &address {
+                Some(raw) => Some(parse_loopback_address(raw)?),
+                None => None,
+            };
             let config_dir = default_config_dir()?;
             let prov_override: Option<LlmProvider> = provider.map(Into::into);
             let creds = if offline && prov_override != Some(LlmProvider::Ollama) {
@@ -1360,8 +1381,8 @@ fn run() -> Result<ExitCode> {
                         domain,
                     }
                 } else {
-                    let sock = address.context(
-                        "Pass either --address <127.0.0.1:port> or --sandbox <https://staging.domain>",
+                    let sock = validated_address.context(
+                        "Pass either --address <127.0.0.1:port|localhost:port|[::1]:port> or --sandbox <https://staging.domain>",
                     )?;
                     AutonomousTarget::Loopback(sock)
                 };
@@ -1493,7 +1514,7 @@ fn run() -> Result<ExitCode> {
                     active_creds,
                 )?
             } else {
-                let sock = address.context("Pass either --address <127.0.0.1:port> or --sandbox <https://staging.domain>")?;
+                let sock = validated_address.context("Pass either --address <127.0.0.1:port|localhost:port|[::1]:port> or --sandbox <https://staging.domain>")?;
                 run_attack(
                     &project_root,
                     sock,
@@ -1624,6 +1645,7 @@ fn run() -> Result<ExitCode> {
             sample_id,
             offline,
         } => {
+            let address = parse_loopback_address(&address)?;
             let creds = default_config_dir()
                 .ok()
                 .and_then(|dir| load_credentials(&dir).ok().flatten());
@@ -2183,6 +2205,7 @@ fn run() -> Result<ExitCode> {
             max_chunks,
             proxy_port,
         } => {
+            let address = parse_loopback_address(&address)?;
             if let Some(port) = proxy_port {
                 let bind_addr: SocketAddr = format!("127.0.0.1:{port}").parse()?;
                 let log_dir = project_root.join(".august-cyber");
@@ -2476,23 +2499,123 @@ fn run() -> Result<ExitCode> {
     }
 }
 
+fn parse_loopback_address(raw: &str) -> Result<SocketAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("[scope_rejected] --address cannot be empty; expected 127.0.0.1:<port>, localhost:<port>, or [::1]:<port>.");
+    }
+    let candidate = if let Some(rest) = trimmed.strip_prefix("http://") {
+        rest.trim_end_matches('/')
+    } else if trimmed.starts_with("https://") {
+        anyhow::bail!(
+            "[scope_rejected] Direct --address targets are hard-locked to local loopback HTTP (127.0.0.1, localhost, [::1]); refused '{trimmed}'. For authorized remote HTTPS targets use --sandbox {trimmed}."
+        );
+    } else {
+        trimmed
+    };
+    if candidate.contains('/') || candidate.contains('?') || candidate.contains('#') {
+        anyhow::bail!(
+            "[scope_rejected] --address must be host:port without a path or query (for example 127.0.0.1:4000 or localhost:4000); got '{trimmed}'."
+        );
+    }
+    if let Ok(sock) = candidate.parse::<SocketAddr>() {
+        if !sock.ip().is_loopback() || sock.port() == 0 {
+            anyhow::bail!(
+                "[scope_rejected] Direct --address targets are hard-locked to local loopback (127.0.0.0/8, localhost, [::1]) with a non-zero port; refused '{trimmed}'. For authorized remote targets use --sandbox https://<verified-domain>."
+            );
+        }
+        return Ok(sock);
+    }
+    if let Some((host, port_str)) = candidate.rsplit_once(':')
+        && host.eq_ignore_ascii_case("localhost")
+    {
+        let port: u16 = port_str.parse().with_context(|| {
+            format!("[scope_rejected] Invalid port in loopback address '{trimmed}'.")
+        })?;
+        if port == 0 {
+            anyhow::bail!("[scope_rejected] Loopback target port must be non-zero; refused '{trimmed}'.");
+        }
+        return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+    anyhow::bail!(
+        "[scope_rejected] Direct --address targets are hard-locked to local loopback (127.0.0.0/8, localhost, [::1]); refused '{trimmed}'. For authorized remote targets use --sandbox https://<verified-domain>."
+    );
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(error) => {
+            let msg = format!("{error:#}");
             let wants_json = std::env::args().any(|a| a == "--json" || a == "json");
             if wants_json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "ok": false,
-                        "error": format!("{error:#}")
-                    })
-                );
+                let code = if msg.contains("[scope_rejected]") {
+                    Some("scope_rejected")
+                } else {
+                    None
+                };
+                if let Some(code) = code {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": false,
+                            "code": code,
+                            "error": msg
+                        })
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": false,
+                            "error": msg
+                        })
+                    );
+                }
             } else {
-                eprintln!("august: {error:#}");
+                eprintln!("august: {msg}");
             }
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_loopback_address;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn loopback_parser_accepts_aliases_and_rejects_external_hosts() {
+        let local = parse_loopback_address("localhost:4000").expect("localhost alias");
+        assert_eq!(local.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(local.port(), 4000);
+
+        let local_http = parse_loopback_address("http://localhost:47651/").expect("http localhost");
+        assert_eq!(local_http.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(local_http.port(), 47651);
+
+        let v6 = parse_loopback_address("[::1]:8080").expect("ipv6 loopback");
+        assert_eq!(v6.ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+        assert_eq!(v6.port(), 8080);
+
+        let v4_alt = parse_loopback_address("127.0.0.2:9000").expect("127/8 loopback");
+        assert_eq!(v4_alt.ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+
+        for bad in [
+            "8.8.8.8:80",
+            "example.com:443",
+            "https://example.com",
+            "169.254.169.254:80",
+            "127.0.0.1:0",
+            "localhost:0",
+            "127.0.0.1:4000/admin",
+        ] {
+            let err = parse_loopback_address(bad).expect_err(bad);
+            assert!(
+                err.to_string().contains("[scope_rejected]"),
+                "expected [scope_rejected] for {bad}, got: {err}"
+            );
         }
     }
 }
