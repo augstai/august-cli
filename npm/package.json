@@ -1,6 +1,6 @@
 {
   "name": "@augustcyber/cli",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "August Cyber CLI — multi-framework API/GraphQL/MCP discovery, BYOK offensive testing, auto-patching, byte-exact retest, and SARIF 2.1.0 CI gates",
   "license": "Apache-2.0",
   "homepage": "https://august.so",

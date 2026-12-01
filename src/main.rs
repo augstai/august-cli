@@ -14,9 +14,10 @@ use august_cli::{
     agent::{run_attack, run_fix, run_sandbox_attack},
     auth::{
         DEFAULT_API_BASE, LlmProvider, PendingAgentAuth, account_api_request, agent_auth_register,
-        agent_auth_verify, default_config_dir, load_credentials, load_pending_auth, redact_key,
-        remove_credentials, remove_pending_auth, resolve_llm_credentials, save_credentials,
-        save_credentials_ex, save_pending_auth, verify_provider_models, verify_remote_models,
+        agent_auth_verify, credential_source_label, default_config_dir, load_credentials,
+        load_pending_auth, redact_key, remove_credentials, remove_pending_auth,
+        resolve_llm_credentials, save_credentials, save_credentials_ex, save_pending_auth,
+        verify_provider_models, verify_remote_models,
     },
     autonomous::AutonomousTarget,
     banner::Style,
@@ -890,6 +891,7 @@ fn run() -> Result<ExitCode> {
                         "authenticated": creds.as_ref().is_some_and(|c| c.verified),
                         "verified": creds.as_ref().is_some_and(|c| c.verified),
                         "provider": creds.as_ref().map(|c| c.provider.as_str()),
+                        "credential_source": creds.as_ref().map(credential_source_label),
                         "api_base": creds.as_ref().map(|c| &c.api_base),
                         "key_preview": creds.as_ref().map(|c| redact_key(&c.api_key)),
                         "routes_discovered": surface.routes.len(),
@@ -908,16 +910,18 @@ fn run() -> Result<ExitCode> {
                 println!("   Project       {}", style.bright(&project_root.display().to_string()));
                 match creds {
                     Some(c) if c.verified => println!(
-                        "   LLM Provider  {} ({} · {} · {})",
+                        "   LLM Provider  {} ({} · {} · {} · {})",
                         style.ok("verified"),
                         c.provider.label(),
+                        credential_source_label(&c),
                         redact_key(&c.api_key),
                         c.api_base
                     ),
                     Some(c) => println!(
-                        "   LLM Provider  {} ({} · {} · saved --offline)",
+                        "   LLM Provider  {} ({} · {} · {} · saved --offline)",
                         style.warn("unverified"),
                         c.provider.label(),
+                        credential_source_label(&c),
                         redact_key(&c.api_key)
                     ),
                     None => println!(
@@ -1355,6 +1359,15 @@ fn run() -> Result<ExitCode> {
             } else {
                 resolve_llm_credentials(&config_dir, prov_override)?
             };
+            if let Some(c) = &creds
+                && !cli.json
+            {
+                eprintln!(
+                    "   Provider      {} ({})",
+                    c.provider.label(),
+                    credential_source_label(c)
+                );
+            }
 
             if agent {
                 if offline && prov_override != Some(LlmProvider::Ollama) {

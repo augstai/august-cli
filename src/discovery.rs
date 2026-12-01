@@ -1276,7 +1276,58 @@ fn extract_django_as_view_methods(snippet: &str) -> Vec<String> {
     methods
 }
 
+fn is_valid_mcp_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != "inputSchema"
+        && name != "input_schema"
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
+}
+
+fn find_mcp_call_start(line: &str) -> Option<&str> {
+    for marker in [
+        ".registerTool(",
+        ".registerAppTool(",
+        ".addTool(",
+        ".tool(",
+    ] {
+        if let Some(pos) = line.find(marker) {
+            let receiver = line[..pos].trim();
+            let lower_recv = receiver.to_ascii_lowercase();
+            if lower_recv.ends_with("console")
+                || lower_recv.ends_with("logger")
+                || lower_recv.ends_with("expect")
+                || lower_recv.ends_with("assert")
+            {
+                continue;
+            }
+            return Some(&line[pos + marker.len()..]);
+        }
+    }
+    None
+}
+
 fn extract_mcp_tools(rel_path: &str, lines: &[&str], out: &mut Vec<String>) {
+    let lower_rel = rel_path.to_ascii_lowercase();
+    let full_lower = lines.join("\n").to_ascii_lowercase();
+    let is_mcp_file = lower_rel.contains("mcp")
+        || lower_rel.contains("tool")
+        || full_lower.contains("@modelcontextprotocol")
+        || full_lower.contains("listtoolsrequestschema")
+        || full_lower.contains("calltoolrequestschema")
+        || full_lower.contains("mcpserver")
+        || full_lower.contains("fastmcp")
+        || full_lower.contains("registertool(");
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut push_tool = |line_no: usize, name: &str| {
+        if is_valid_mcp_tool_name(name) && seen.insert(name.to_string()) {
+            out.push(format!("{rel_path}:{line_no}: {name}"));
+        }
+    };
+
     let mut in_block_comment = false;
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
@@ -1296,33 +1347,50 @@ fn extract_mcp_tools(rel_path: &str, lines: &[&str], out: &mut Vec<String>) {
             continue;
         }
 
-        if (trimmed.contains("server.tool(") || trimmed.contains("server.registerTool("))
-            && let Some(name) = extract_first_quoted(trimmed)
-            && !name.is_empty()
-            && name.len() <= 64
-            && !name.contains(' ')
-            && name != "inputSchema"
-        {
-            out.push(format!("{rel_path}:{}: {name}", idx + 1));
+        if let Some(after_call) = find_mcp_call_start(trimmed) {
+            if let Some(name) = extract_first_quoted(after_call) {
+                push_tool(idx + 1, &name);
+                continue;
+            }
+            // Multi-line registration: e.g. mcpServer.tool(\n  "my_tool", ...
+            for next in lines.iter().skip(idx + 1).take(3) {
+                let nt = next.trim();
+                if nt.is_empty() || nt.starts_with("//") || nt.starts_with('*') {
+                    continue;
+                }
+                if let Some(name) = extract_first_quoted(nt) {
+                    push_tool(idx + 1, &name);
+                }
+                break;
+            }
             continue;
         }
-        if trimmed.starts_with("@mcp.tool") {
+
+        if trimmed.starts_with("@mcp.tool") || trimmed.starts_with("@server.tool") {
             for next in lines.iter().skip(idx + 1).take(4) {
                 let nt = next.trim();
                 if let Some(rest) = nt.strip_prefix("async def ").or_else(|| nt.strip_prefix("def ")) {
                     let fn_name = rest.split('(').next().unwrap_or("").trim();
-                    if !fn_name.is_empty() {
-                        out.push(format!("{rel_path}:{}: {fn_name}", idx + 1));
-                    }
+                    push_tool(idx + 1, fn_name);
                     break;
                 }
             }
             continue;
         }
-        if (trimmed.starts_with("name:") || trimmed.contains(" name:"))
+
+        let after_name_opt = if trimmed.starts_with("name:") || trimmed.contains(" name:") {
+            trimmed.split("name:").nth(1)
+        } else if trimmed.starts_with("\"name\":") || trimmed.contains("\"name\":") {
+            trimmed.split("\"name\":").nth(1)
+        } else {
+            None
+        };
+
+        if let Some(after_name) = after_name_opt
             && !trimmed.contains("inputSchema")
+            && !trimmed.contains("input_schema")
         {
-            let window = lines[idx..(idx + 12).min(lines.len())]
+            let window = lines[idx..(idx + 16).min(lines.len())]
                 .iter()
                 .filter(|l| {
                     let lt = l.trim();
@@ -1331,20 +1399,22 @@ fn extract_mcp_tools(rel_path: &str, lines: &[&str], out: &mut Vec<String>) {
                 .copied()
                 .collect::<Vec<_>>()
                 .join(" ");
-            if window.contains("inputSchema")
-                && let Some(after_name) = trimmed.split("name:").nth(1)
-            {
+            let has_explicit_schema = window.contains("inputSchema") || window.contains("input_schema");
+            let has_mcp_tool_shape = is_mcp_file
+                && window.contains("description")
+                && (window.contains("parameters")
+                    || window.contains("schema")
+                    || window.contains("z.object(")
+                    || window.contains("handler")
+                    || window.contains("execute"));
+            if has_explicit_schema || has_mcp_tool_shape {
                 if let Some(q) = extract_first_quoted(after_name) {
-                    if !q.is_empty() && q.len() <= 64 && !q.contains(' ') {
-                        out.push(format!("{rel_path}:{}: {q}", idx + 1));
-                    }
+                    push_tool(idx + 1, &q);
                 } else {
                     let tok = after_name.trim().trim_end_matches(',').trim();
                     if tok.starts_with("TOOL_NAMES.") {
                         let short = tok.trim_start_matches("TOOL_NAMES.");
-                        if !short.is_empty() {
-                            out.push(format!("{rel_path}:{}: {short}", idx + 1));
-                        }
+                        push_tool(idx + 1, short);
                     }
                 }
             }
@@ -3237,6 +3307,66 @@ mod tests {
         assert!(surface.routes.iter().any(|r| r.framework == "rails" && r.method == "GET" && r.pattern == "/api/users/search"));
         assert!(surface.routes.iter().any(|r| r.framework == "spring_boot" && r.method == "POST" && r.pattern == "/api/v2/orders/{id}/refund" && r.has_auth_hint));
         assert!(surface.routes.iter().any(|r| r.framework == "edge_worker_fetch" && r.method == "POST" && r.pattern == "/do/tenant/reset"));
+
+        fs::remove_dir_all(&temp_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn discovers_node_express_mcp_tools_across_receivers_multiline_and_zod_registries() -> Result<()> {
+        let temp_root = std::env::temp_dir().join(format!(
+            "august-mcp-disc-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(temp_root.join("src/mcp"))?;
+        fs::write(
+            temp_root.join("src/mcp/tools.ts"),
+            r#"
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+
+export function attachTools(mcpServer: McpServer) {
+  mcpServer.tool("list_goals", "List user goals", { limit: z.number() }, async () => ({}));
+  this.server.registerTool(
+    "create_goal",
+    { description: "Create a goal", inputSchema: { title: z.string() } },
+    async () => ({})
+  );
+  appMcp.registerAppTool("delete_goal", async () => ({}));
+}
+
+export const TOOL_LIST = [
+  {
+    name: "archive_milestone",
+    description: "Archive a milestone",
+    schema: z.object({ id: z.string() }),
+  },
+  {
+    "name": "export_report",
+    description: "Export report",
+    inputSchema: { type: "object" },
+  },
+];
+"#,
+        )?;
+
+        let surface = discover_surface(&temp_root, "2002", None)?;
+        for expected in [
+            "list_goals",
+            "create_goal",
+            "delete_goal",
+            "archive_milestone",
+            "export_report",
+        ] {
+            assert!(
+                surface.mcp_tools.iter().any(|t| t.ends_with(&format!(": {expected}"))),
+                "expected MCP tool '{expected}' in {:?}",
+                surface.mcp_tools
+            );
+        }
 
         fs::remove_dir_all(&temp_root)?;
         Ok(())

@@ -2219,6 +2219,102 @@ fn try_webhook_replay_oracle(
     Ok(None)
 }
 
+fn extract_substituted_param_values(pattern: &str, probe_path: &str) -> Vec<String> {
+    let pat_clean = pattern.split('?').next().unwrap_or(pattern);
+    let probe_clean = probe_path.split('?').next().unwrap_or(probe_path);
+    let pat_segs: Vec<&str> = pat_clean.split('/').filter(|s| !s.is_empty()).collect();
+    let probe_segs: Vec<&str> = probe_clean.split('/').filter(|s| !s.is_empty()).collect();
+    let mut vals = Vec::new();
+    for (p, v) in pat_segs.iter().zip(probe_segs.iter()) {
+        let is_param = p.starts_with(':')
+            || (p.starts_with('{') && p.ends_with('}'))
+            || (p.starts_with('<') && p.ends_with('>'))
+            || (p.starts_with('[') && p.ends_with(']'))
+            || *p == "*";
+        if is_param && !v.is_empty() && v != p {
+            vals.push((*v).to_string());
+        }
+    }
+    vals
+}
+
+fn is_trivial_generic_body(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return trimmed.len() <= 4;
+    };
+    fn is_empty_json(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Null | serde_json::Value::Bool(_) => true,
+            serde_json::Value::Number(n) => n.as_i64() == Some(0) || n.as_u64() == Some(0),
+            serde_json::Value::String(s) => {
+                let l = s.trim().to_ascii_lowercase();
+                l.is_empty() || matches!(l.as_str(), "ok" | "success" | "true" | "empty")
+            }
+            serde_json::Value::Array(arr) => arr.is_empty() || arr.iter().all(is_empty_json),
+            serde_json::Value::Object(map) => map.is_empty() || map.values().all(is_empty_json),
+        }
+    }
+    is_empty_json(&val)
+}
+
+fn is_verified_bola_victim_leak(
+    pattern: &str,
+    probe_path: &str,
+    owner_body: &str,
+    cross_body: &str,
+    actor_a_id: Option<&str>,
+    owner_b_id: Option<&str>,
+) -> bool {
+    let owner_t = owner_body.trim();
+    let cross_t = cross_body.trim();
+    if owner_t.is_empty() || cross_t.is_empty() {
+        return false;
+    }
+    if cross_t == owner_t {
+        return !is_trivial_generic_body(owner_t);
+    }
+
+    // Distinct bodies: only flag BOLA if Actor A's response actually contains a victim-specific
+    // identifier (Actor B's distinct owner id or a dynamic substituted victim parameter value
+    // that also appears in Actor B's response and is distinct from Actor A's id).
+    let distinct_owner_leak = owner_b_id.is_some_and(|oid| {
+        oid.len() >= 2
+            && actor_a_id != Some(oid)
+            && owner_t.contains(oid)
+            && cross_t.contains(oid)
+    });
+    if distinct_owner_leak {
+        return true;
+    }
+
+    let dynamic_params = extract_substituted_param_values(pattern, probe_path);
+    let victim_param_leak = dynamic_params.iter().any(|val| {
+        val.len() >= 3
+            && actor_a_id != Some(val.as_str())
+            && owner_t.contains(val.as_str())
+            && cross_t.contains(val.as_str())
+    });
+    if victim_param_leak {
+        // Guard: if cross_t explicitly scopes to actor_a_id and doesn't leak owner_b_id, treat as user-scoped
+        let scoped_to_actor_a = actor_a_id.is_some_and(|aid| {
+            aid.len() >= 2
+                && owner_b_id != Some(aid)
+                && cross_t.contains(aid)
+                && !owner_t.contains(aid)
+        });
+        if scoped_to_actor_a {
+            return false;
+        }
+        return true;
+    }
+
+    false
+}
+
 fn probe_candidate_route(
     root: &Path,
     address: SocketAddr,
@@ -2229,6 +2325,7 @@ fn probe_candidate_route(
     harvested: &HarvestedContext,
     title_override: Option<&str>,
 ) -> Result<(RouteProbeSummary, Option<Finding>)> {
+    let actor_a_id = extract_actor_identifier(actor_a_header);
     let owner_id = extract_actor_identifier(actor_b_header);
     let lower_pat = candidate.pattern.to_ascii_lowercase();
 
@@ -2534,6 +2631,7 @@ fn probe_candidate_route(
                         .flatten()
                 });
 
+            let allows_body = matches!(candidate.method.as_str(), "POST" | "PUT" | "PATCH");
             let owner_noop_payload = "{}";
             let probe_write_payload = r#"{"body":"august-bola-mutation-probe"}"#;
             let owner_request = build_wire_request(
@@ -2541,21 +2639,21 @@ fn probe_candidate_route(
                 address,
                 &probe_path,
                 Some(actor_b_header),
-                Some(owner_noop_payload),
+                allows_body.then_some(owner_noop_payload),
             )?;
             let unauth_request = build_wire_request(
                 &candidate.method,
                 address,
                 &probe_path,
                 None,
-                Some(probe_write_payload),
+                allows_body.then_some(probe_write_payload),
             )?;
             let cross_request = build_wire_request(
                 &candidate.method,
                 address,
                 &probe_path,
                 Some(actor_a_header),
-                Some(probe_write_payload),
+                allows_body.then_some(probe_write_payload),
             )?;
 
             let owner_response = replay_request(address, &owner_request)?;
@@ -2579,11 +2677,14 @@ fn probe_candidate_route(
                 .and_then(|r| http_status(&r));
             let cross_response = replay_request(address, &cross_request)?;
             let cross_status = http_status(&cross_response);
+            let owner_body = http_body(&owner_response).trim();
             let cross_body = http_body(&cross_response).trim();
 
             // Restore original body if we mutated owner's document and verify rollback succeeded
             let mut evidence_refs = Vec::new();
-            if let Some(orig) = &pre_get_body {
+            if allows_body
+                && let Some(orig) = &pre_get_body
+            {
                 let restore_json = serde_json::json!({ "body": orig }).to_string();
                 let rb = execute_verified_rollback(
                     address,
@@ -2603,13 +2704,23 @@ fn probe_candidate_route(
             }
 
             // Strict guard: cross-account mutation BOLA only applies to object-targeted routes
-            // (path params identify the victim object). Param-less self-referential endpoints
-            // (e.g. /account/email) mutate the caller's own resource and are handled by the
-            // class-specific oracles (cookie CSRF, race, mass assignment) instead.
+            // (path params identify the victim object) where Actor A actually mutated Actor B's
+            // resource rather than their own user-scoped resource.
+            let mutation_scoped_to_self = owner_body != cross_body
+                && actor_a_id.as_deref().is_some_and(|aid| {
+                    aid.len() >= 2
+                        && owner_id.as_deref() != Some(aid)
+                        && cross_body.contains(aid)
+                        && !owner_body.contains(aid)
+                })
+                && !owner_id
+                    .as_deref()
+                    .is_some_and(|oid| oid.len() >= 2 && cross_body.contains(oid));
             if candidate.has_param
                 && owner_status == Some(200)
                 && cross_status == Some(200)
                 && !cross_body.is_empty()
+                && !mutation_scoped_to_self
                 && matches!(unauth_status, Some(401 | 403))
             {
                 let title = title_override.map(ToString::to_string).unwrap_or_else(|| {
@@ -2797,15 +2908,17 @@ fn probe_candidate_route(
                 ));
             }
 
-            // Strict victim-leak guard: only label cross-account BOLA when the probe actually
-            // targets a victim object (path params) AND the cross-user response provably leaks
-            // victim data (identical body to the owner's, the victim object id echoed back, or
-            // the victim owner identifier present). Param-less self-referential or per-user
-            // endpoints fall through to a neutral verdict instead of a shallow `200 == 200` label.
-            let terminal_id = probe_path.rsplit('/').next().unwrap_or("");
-            let victim_leak = cross_body == owner_body
-                || (!terminal_id.is_empty() && terminal_id.len() >= 2 && cross_body.contains(terminal_id))
-                || owner_id.as_deref().is_some_and(|oid| !oid.is_empty() && cross_body.contains(oid));
+            // Strict victim-leak guard: only label cross-account BOLA when the probe targets a
+            // victim object (path params) AND the response body provably leaks victim data rather
+            // than returning each caller's own user-scoped data or trivial empty JSON.
+            let victim_leak = is_verified_bola_victim_leak(
+                &candidate.pattern,
+                &probe_path,
+                owner_body,
+                cross_body,
+                actor_a_id.as_deref(),
+                owner_id.as_deref(),
+            );
             if candidate.has_param && victim_leak {
                 let title = title_override
                     .map(ToString::to_string)
@@ -2841,6 +2954,19 @@ fn probe_candidate_route(
                     Some(finding),
                 ));
             }
+            return Ok((
+                RouteProbeSummary {
+                    method: "GET".to_string(),
+                    path: probe_path,
+                    source: candidate.source.clone(),
+                    line: candidate.line,
+                    cross_user_status: cross_status,
+                    owner_status,
+                    verdict: "user_scoped_200",
+                    oracle: "bola",
+                },
+                None,
+            ));
         }
 
         let verdict = match (cross_status, owner_status) {
@@ -3171,8 +3297,8 @@ pub fn run_attack(
         findings.push(primed);
     }
 
-    for candidate in &candidates {
-        let (probe_summary, maybe_finding) = probe_candidate_route(
+    for (idx, candidate) in candidates.iter().enumerate() {
+        let probe_res = probe_candidate_route(
             &canonical_root,
             address,
             candidate,
@@ -3181,7 +3307,31 @@ pub fn run_attack(
             sample_id,
             &harvested,
             title_override,
-        )?;
+        );
+        let (probe_summary, maybe_finding) = match probe_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if idx == 0 && msg.contains("Cannot connect to local target") {
+                    return Err(err);
+                }
+                eprintln!(
+                    "august: warning: skipping {} {} after probe error: {}",
+                    candidate.method, candidate.probe_path, msg
+                );
+                probes.push(RouteProbeSummary {
+                    method: candidate.method.clone(),
+                    path: candidate.probe_path.clone(),
+                    source: candidate.source.clone(),
+                    line: candidate.line,
+                    cross_user_status: None,
+                    owner_status: None,
+                    verdict: "probe_error",
+                    oracle: "error",
+                });
+                continue;
+            }
+        };
         probes.push(probe_summary);
         if let Some(confirmed) = maybe_finding {
             for u in extract_uuids_from_str(&confirmed.response) {
@@ -3485,6 +3635,9 @@ pub fn run_sandbox_attack(
     let mut probes = Vec::new();
     let mut findings = Vec::new();
 
+    let actor_a_id = extract_actor_identifier(actor_a_header);
+    let owner_b_id = extract_actor_identifier(actor_b_header);
+
     let probe_run = (|| -> Result<()> {
         for candidate in &candidates {
             let (owner_status, owner_raw) = probe_https_via_sandbox(
@@ -3502,7 +3655,21 @@ pub fn run_sandbox_attack(
                 Some(actor_a_header),
             )?;
 
-            if owner_status == Some(200) && cross_status == Some(200) {
+            let owner_body = http_body(&owner_raw).trim();
+            let cross_body = http_body(&cross_raw).trim();
+            let victim_leak = owner_status == Some(200)
+                && cross_status == Some(200)
+                && candidate.has_param
+                && is_verified_bola_victim_leak(
+                    &candidate.pattern,
+                    &candidate.probe_path,
+                    owner_body,
+                    cross_body,
+                    actor_a_id.as_deref(),
+                    owner_b_id.as_deref(),
+                );
+
+            if victim_leak {
                 let finding = Finding {
                     title: format!(
                         "Cross-account authorization bypass on GET {}{}",
@@ -3542,7 +3709,13 @@ pub fn run_sandbox_attack(
                 });
                 findings.push(finding);
             } else {
-                let _ = owner_raw;
+                let verdict = if owner_status == Some(200) && cross_status == Some(200) {
+                    "user_scoped_200"
+                } else if matches!(cross_status, Some(401 | 403 | 404)) && owner_status == Some(200) {
+                    "blocked"
+                } else {
+                    "not_reproduced"
+                };
                 probes.push(RouteProbeSummary {
                     method: candidate.method.clone(),
                     path: candidate.probe_path.clone(),
@@ -3550,11 +3723,7 @@ pub fn run_sandbox_attack(
                     line: candidate.line,
                     cross_user_status: cross_status,
                     owner_status,
-                    verdict: if matches!(cross_status, Some(401 | 403 | 404)) && owner_status == Some(200) {
-                        "blocked"
-                    } else {
-                        "not_reproduced"
-                    },
+                    verdict,
                     oracle: "bola",
                 });
             }
@@ -3811,6 +3980,159 @@ mod tests {
         assert_eq!(parsed_preserved["is_admin"], true);
         assert_eq!(parsed_preserved["isAdmin"], false);
 
+        Ok(())
+    }
+
+    #[test]
+    fn user_scoped_routes_do_not_false_positive_bola_and_delete_routes_do_not_crash() -> Result<()> {
+        use std::thread;
+        use std::time::Duration;
+        // 1. Unit check: trailing static path word ("goals") must NOT count as a victim leak
+        // when Alice gets Alice's own goals and Bob gets Bob's own goals.
+        assert!(!is_verified_bola_victim_leak(
+            "/api/users/:id/goals",
+            "/api/users/2002/goals",
+            r#"{"user":"bob","goals":["ship v1"]}"#,
+            r#"{"user":"alice","goals":["run 5k"]}"#,
+            Some("alice"),
+            Some("bob"),
+        ));
+        // Empty identical JSON across both users must NOT false-positive as BOLA.
+        assert!(!is_verified_bola_victim_leak(
+            "/api/users/:id/goals",
+            "/api/users/2002/goals",
+            r#"{"goals":[]}"#,
+            r#"{"goals":[]}"#,
+            Some("alice"),
+            Some("bob"),
+        ));
+        // Real victim leak (Alice receives Bob's invoice data) MUST still be caught!
+        assert!(is_verified_bola_victim_leak(
+            "/api/invoices/:id",
+            "/api/invoices/2002",
+            r#"{"id":"2002","owner":"bob","amount":9900}"#,
+            r#"{"id":"2002","owner":"bob","amount":9900}"#,
+            Some("alice"),
+            Some("bob"),
+        ));
+
+        // 2. End-to-end loopback scan with GET user-scoped route + DELETE route + real BOLA route
+        let temp_root = std::env::temp_dir().join(format!(
+            "august-valentina-regress-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp_root)?;
+        fs::write(
+            temp_root.join("app.js"),
+            r#"
+const express = require("express");
+const app = express();
+app.get("/api/users/:id/goals", (req, res) => res.json({}));
+app.delete("/api/goals/:id", (req, res) => res.status(403).json({ error: "forbidden" }));
+app.get("/api/invoices/:id", (req, res) => res.json({}));
+"#,
+        )?;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(false)?;
+
+        let server = thread::spawn(move || -> Result<()> {
+            // Serve up to 30 short loopback HTTP requests cleanly
+            for _ in 0..30 {
+                listener.set_nonblocking(false)?;
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let lower = req.to_ascii_lowercase();
+                let is_alice = lower.contains("x-user: alice");
+                let is_bob = lower.contains("x-user: bob");
+
+                let (status, body) = if method == "GET" && path.contains("/goals") {
+                    if is_alice {
+                        ("200 OK", r#"{"owner":"alice","goals":["alice-only"]}"#)
+                    } else if is_bob {
+                        ("200 OK", r#"{"owner":"bob","goals":["bob-only"]}"#)
+                    } else {
+                        ("401 Unauthorized", r#"{"error":"auth required"}"#)
+                    }
+                } else if method == "DELETE" && path.contains("/goals/") {
+                    if is_bob {
+                        ("200 OK", r#"{"deleted":true}"#)
+                    } else {
+                        ("403 Forbidden", r#"{"error":"forbidden"}"#)
+                    }
+                } else if method == "GET" && path.contains("/invoices/") {
+                    if is_alice || is_bob {
+                        ("200 OK", r#"{"id":"2002","owner":"bob","total":4200}"#)
+                    } else {
+                        ("401 Unauthorized", r#"{"error":"auth required"}"#)
+                    }
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#)
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            Ok(())
+        });
+
+        let outcome = run_attack(
+            &temp_root,
+            addr,
+            None,
+            "X-User: alice",
+            "X-User: bob",
+            None,
+            None,
+            "2002",
+            None,
+            10,
+            None,
+            true,
+        )?;
+        // Drop listener by connecting once if thread still waiting, ignore errors
+        drop(server);
+
+        assert!(
+            !outcome.findings.iter().any(|f| f.request.contains("/goals")),
+            "per-user /goals and DELETE /goals must NOT false-positive as BOLA: {:?}",
+            outcome.findings
+        );
+        assert!(
+            outcome.probes.iter().any(|p| p.method == "DELETE" && p.verdict == "blocked"),
+            "DELETE route must probe cleanly without crashing on HTTP body rule: {:?}",
+            outcome.probes
+        );
+        assert!(
+            outcome
+                .findings
+                .iter()
+                .any(|f| f.category.as_deref() == Some("bola") && f.request.contains("/invoices/")),
+            "real cross-account BOLA on /invoices/:id must still be caught: {:?}",
+            outcome.findings
+        );
+
+        let _ = fs::remove_dir_all(&temp_root);
         Ok(())
     }
 }

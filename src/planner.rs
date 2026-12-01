@@ -2454,13 +2454,58 @@ fn handle_record_finding(
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
-    let source = if !raw_source.is_empty() && validate_source(ctx.canonical_root, raw_source).is_ok()
+    let mut parsed_line = args.get("line").and_then(Value::as_u64).unwrap_or(0);
+    let mut normalized_source = raw_source.to_string();
+    if let Some(root_str) = ctx.canonical_root.to_str() {
+        let root_prefix = format!("{}/", root_str.trim_end_matches('/'));
+        if let Some(stripped) = normalized_source.strip_prefix(&root_prefix) {
+            normalized_source = stripped.to_string();
+        }
+    }
+    if let Some(stripped) = normalized_source.strip_prefix("./") {
+        normalized_source = stripped.to_string();
+    }
+    if let Some((path_part, line_part)) = normalized_source.rsplit_once(':')
+        && !path_part.is_empty()
+        && let Ok(n) = line_part.parse::<u64>()
     {
-        raw_source.to_string()
+        if parsed_line == 0 {
+            parsed_line = n;
+        }
+        normalized_source = path_part.to_string();
+    }
+    let source = if !normalized_source.is_empty()
+        && validate_source(ctx.canonical_root, &normalized_source).is_ok()
+    {
+        normalized_source
     } else {
-        String::new()
+        // Fallback: infer source file from discovered routes matching the proof request path/method
+        let proof_clean = proof_rec.path.split('?').next().unwrap_or(&proof_rec.path);
+        let inferred = ctx
+            .surface
+            .routes
+            .iter()
+            .find(|r| {
+                r.method.eq_ignore_ascii_case(&proof_rec.method)
+                    && (r.probe_path == proof_clean
+                        || r.pattern == proof_clean
+                        || proof_clean.starts_with(r.pattern.split([':', '{', '<', '[']).next().unwrap_or("")))
+            })
+            .or_else(|| {
+                let unique: BTreeSet<&str> =
+                    ctx.surface.routes.iter().map(|r| r.source.as_str()).collect();
+                if unique.len() == 1 {
+                    ctx.surface.routes.first()
+                } else {
+                    None
+                }
+            });
+        match inferred {
+            Some(r) if validate_source(ctx.canonical_root, &r.source).is_ok() => r.source.clone(),
+            _ => String::new(),
+        }
     };
-    let line = args.get("line").and_then(Value::as_u64).unwrap_or(1).max(1) as u32;
+    let line = parsed_line.max(1) as u32;
 
     let retest = match (&ctx.cfg.target, owner_request) {
         (AutonomousTarget::Loopback(addr), Some(owner_req))
@@ -3648,14 +3693,14 @@ fn worker_tool_definitions(sandbox_enabled: bool) -> Vec<Value> {
                         "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
                         "category": { "type": "string" },
                         "proof_tx_id": { "type": "integer", "description": "Required real tx_id proving the vulnerability" },
-                        "baseline_tx_id": { "type": "integer", "description": "Optional owner/baseline tx_id" },
+                        "baseline_tx_id": { "type": "integer", "description": "Owner/baseline tx_id proving legitimate access (include whenever available for automated regression retesting)" },
                         "verification_tx_id": { "type": "integer", "description": "Optional follow-up verification tx_id" },
                         "supporting_tx_ids": {
                             "type": "array",
                             "items": { "type": "integer" },
                             "description": "Optional additional supporting tx_ids"
                         },
-                        "source": { "type": "string" },
+                        "source": { "type": "string", "description": "Relative file path inside the project (e.g. 'app.py' or 'src/routes/users.ts'), without ':line'" },
                         "line": { "type": "integer" },
                         "summary": { "type": "string" },
                         "remediation": { "type": "string" }

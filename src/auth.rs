@@ -333,7 +333,7 @@ fn load_env_provider_creds(provider: LlmProvider) -> Result<Option<Credentials>>
                     api_base: validate_api_base(&base)?,
                     default_model: None,
                     verified: true,
-                    updated_at: "environment".to_string(),
+                    updated_at: "env:AUGUST_API_KEY".to_string(),
                     profiles: BTreeMap::new(),
                 }));
             }
@@ -350,7 +350,7 @@ fn load_env_provider_creds(provider: LlmProvider) -> Result<Option<Credentials>>
                     api_base: validate_api_base(&base)?,
                     default_model: None,
                     verified: true,
-                    updated_at: "environment".to_string(),
+                    updated_at: "env:OPENAI_API_KEY".to_string(),
                     profiles: BTreeMap::new(),
                 }));
             }
@@ -367,7 +367,7 @@ fn load_env_provider_creds(provider: LlmProvider) -> Result<Option<Credentials>>
                     api_base: validate_api_base(&base)?,
                     default_model: None,
                     verified: true,
-                    updated_at: "environment".to_string(),
+                    updated_at: "env:ANTHROPIC_API_KEY".to_string(),
                     profiles: BTreeMap::new(),
                 }));
             }
@@ -382,7 +382,7 @@ fn load_env_provider_creds(provider: LlmProvider) -> Result<Option<Credentials>>
                     api_base: LlmProvider::Openrouter.default_api_base().to_string(),
                     default_model: None,
                     verified: true,
-                    updated_at: "environment".to_string(),
+                    updated_at: "env:OPENROUTER_API_KEY".to_string(),
                     profiles: BTreeMap::new(),
                 }));
             }
@@ -397,7 +397,7 @@ fn load_env_provider_creds(provider: LlmProvider) -> Result<Option<Credentials>>
                     api_base: LlmProvider::Gemini.default_api_base().to_string(),
                     default_model: None,
                     verified: true,
-                    updated_at: "environment".to_string(),
+                    updated_at: "env:GEMINI_API_KEY".to_string(),
                     profiles: BTreeMap::new(),
                 }));
             }
@@ -409,7 +409,7 @@ fn load_env_provider_creds(provider: LlmProvider) -> Result<Option<Credentials>>
                 api_base: ollama_base_from_env()?,
                 default_model: None,
                 verified: true,
-                updated_at: "environment".to_string(),
+                updated_at: "env:OLLAMA_HOST".to_string(),
                 profiles: BTreeMap::new(),
             }));
         }
@@ -417,11 +417,17 @@ fn load_env_provider_creds(provider: LlmProvider) -> Result<Option<Credentials>>
     Ok(None)
 }
 
-pub fn load_credentials(config_dir: &Path) -> Result<Option<Credentials>> {
-    if let Some(env_creds) = load_env_provider_creds(LlmProvider::Cybercart)? {
-        return Ok(Some(env_creds));
+pub fn credential_source_label(creds: &Credentials) -> String {
+    if let Some(env_var) = creds.updated_at.strip_prefix("env:") {
+        format!("env {env_var}")
+    } else if creds.updated_at == "environment" {
+        format!("env {}", creds.provider.env_var_name())
+    } else {
+        "august login (credentials.json)".to_string()
     }
+}
 
+fn load_stored_credentials(config_dir: &Path) -> Result<Option<Credentials>> {
     let path = config_dir.join("credentials.json");
     if !path.try_exists().context("Cannot inspect credentials path")? {
         return Ok(None);
@@ -437,9 +443,16 @@ pub fn load_credentials(config_dir: &Path) -> Result<Option<Credentials>> {
     Ok(Some(loaded))
 }
 
-/// Resolves LLM credentials across explicit `--provider`, standard BYOK env vars
-/// (`AUGUST_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`,
-/// `OLLAMA_HOST`), and stored `~/.config/august/credentials.json`.
+pub fn load_credentials(config_dir: &Path) -> Result<Option<Credentials>> {
+    if let Some(env_creds) = load_env_provider_creds(LlmProvider::Cybercart)? {
+        return Ok(Some(env_creds));
+    }
+    load_stored_credentials(config_dir)
+}
+
+/// Resolves LLM credentials across explicit `--provider`, `AUGUST_API_KEY`, stored
+/// `~/.config/august/credentials.json` from `august login`, and fallback BYOK env vars
+/// (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `OLLAMA_HOST`).
 pub fn resolve_llm_credentials(
     config_dir: &Path,
     provider_override: Option<LlmProvider>,
@@ -455,7 +468,7 @@ pub fn resolve_llm_credentials(
         {
             return load_env_provider_creds(LlmProvider::Ollama);
         }
-        if let Some(stored) = load_credentials(config_dir)? {
+        if let Some(stored) = load_stored_credentials(config_dir)? {
             if stored.provider == prov {
                 return Ok(Some(stored));
             }
@@ -482,8 +495,14 @@ pub fn resolve_llm_credentials(
         );
     }
 
+    if let Some(env_c) = load_env_provider_creds(LlmProvider::Cybercart)? {
+        return Ok(Some(env_c));
+    }
+    if let Some(stored) = load_stored_credentials(config_dir)? {
+        return Ok(Some(stored));
+    }
+
     for prov in [
-        LlmProvider::Cybercart,
         LlmProvider::Openai,
         LlmProvider::Anthropic,
         LlmProvider::Openrouter,
@@ -496,7 +515,7 @@ pub fn resolve_llm_credentials(
     if std::env::var("OLLAMA_HOST").is_ok_and(|v| !v.trim().is_empty()) {
         return load_env_provider_creds(LlmProvider::Ollama);
     }
-    load_credentials(config_dir)
+    Ok(None)
 }
 
 pub fn remove_credentials(config_dir: &Path) -> Result<bool> {
@@ -830,6 +849,69 @@ mod tests {
         assert_eq!(stored.provider, LlmProvider::Openai);
         assert!(stored.profiles.contains_key("anthropic"));
         assert!(stored.profiles.contains_key("openai"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stored_august_login_beats_ambient_gemini_env_key() {
+        use std::env;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = env::temp_dir().join(format!(
+            "august-auth-prec-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        save_credentials_ex(
+            &dir,
+            LlmProvider::Cybercart,
+            "aug_live_test_key_0123456789abcdef",
+            "https://api.august.so/v1",
+            None,
+            true,
+        )
+        .expect("save august login");
+
+        let prev_gemini = env::var("GEMINI_API_KEY").ok();
+        let prev_august = env::var("AUGUST_API_KEY").ok();
+        // SAFETY: unit test restores process env immediately after assertions.
+        unsafe {
+            env::remove_var("AUGUST_API_KEY");
+            env::set_var("GEMINI_API_KEY", "AIzaSyTestAmbientGeminiKey0123456789");
+        }
+
+        let resolved = resolve_llm_credentials(&dir, None)
+            .expect("resolve default")
+            .expect("should resolve stored credentials");
+        assert_eq!(
+            resolved.provider,
+            LlmProvider::Cybercart,
+            "stored august login must not be silently hijacked by ambient GEMINI_API_KEY"
+        );
+        assert_eq!(
+            credential_source_label(&resolved),
+            "august login (credentials.json)"
+        );
+
+        let explicit = resolve_llm_credentials(&dir, Some(LlmProvider::Gemini))
+            .expect("resolve explicit gemini")
+            .expect("should resolve gemini on explicit --provider");
+        assert_eq!(explicit.provider, LlmProvider::Gemini);
+        assert_eq!(credential_source_label(&explicit), "env GEMINI_API_KEY");
+
+        // SAFETY: restoring previous environment variables.
+        unsafe {
+            match prev_gemini {
+                Some(v) => env::set_var("GEMINI_API_KEY", v),
+                None => env::remove_var("GEMINI_API_KEY"),
+            }
+            if let Some(v) = prev_august {
+                env::set_var("AUGUST_API_KEY", v);
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
