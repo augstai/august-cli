@@ -4,7 +4,7 @@
 
 Live on [Product Hunt](https://www.producthunt.com/products/august-cyber) today · [Claim 100 free August Enclave cloud hours (no card)](https://august.so/console/sign-up)
 
-August (`v0.6.2`, Apache-2.0) is an open-source offensive security CLI written in Rust. Point it at a codebase and a running target: it maps your APIs, GraphQL endpoints, and MCP servers, runs real exploit chains (auth bypasses, cross-tenant leaks, SSRF, SQLi, CSRF, race conditions, webhook replay), writes the minimal code fix, and locks in an executable curl regression test.
+August (`v0.6.3`, Apache-2.0) is an open-source offensive security CLI written in Rust. Point it at a codebase and a running target: it maps your APIs, GraphQL endpoints, and MCP servers, runs real exploit chains (auth bypasses, cross-tenant leaks, SSRF, SQLi, CSRF, race conditions, webhook replay), inventories post-quantum cryptography readiness (`august pqc`), writes the minimal code fix, and locks in an executable curl regression test.
 
 Run it locally for free (`--offline` or bring your own OpenAI, Anthropic, OpenRouter, Gemini, or Ollama key), or launch **August Enclave** at [august.so](https://august.so), our isolated cloud environment locked strictly to domains you prove you own.
 
@@ -33,6 +33,7 @@ Upgrade anytime with `august upgrade` (or `august upgrade --check`).
 - **Executable regression scripts & three-state retest (`august retest`)**: Generates shell-safe `.august-cyber/regressions/<category>-<hash>.sh` curl regression tests with precursor chain setup and post-fix assertions, wired directly into `august retest` (`blocked` / `still_exposed` / `inconclusive`).
 - **Bring Your Own Model (BYOK) & hypothesis coverage gate**: Plug in `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, local `OLLAMA_HOST` (`--provider ollama`), or `AUGUST_API_KEY` (August CyberCART) for multi-agent assessments (`august attack --agent`) with persistent `SessionDb` hypothesis tracking (`OPEN -> TESTING -> VERIFIED/REFUTED/PIVOT`), coverage enforcement (exits `4` on zero-evidence early exit), and closed-loop patching (`august fix --apply --verify`).
 - **August Enclave (`august.so`)**: Run `august` inside an isolated single-tenant Cloudflare microVM whose outbound traffic is hard-locked at the network layer to domains you prove you own (DNS TXT or `/.well-known/august-verify.txt`), with SHA-256 hash-chained evidence logs. Need independent human sign-off for enterprise procurement or audits? Request an **August Review** at [august.so/services](https://august.so/services).
+- **60-second Post-Quantum Cryptography readiness (`august pqc`)**: Inventories RSA, ECDSA, Ed25519, JWT signing algorithms (`RS256`/`ES256`/`EdDSA`), PEM headers (never touches private key bytes), repo crypto dependencies, live TLS (`X25519MLKEM768` + CDN edge detection), live SSH `KEXINIT` (`mlkem768x25519-sha256` / `sntrup761`), and MCP OAuth/JWKS endpoints. Exports terminal scorecards, CycloneDX 1.6 CBOM JSON (`--format cbom`), and standalone HTML reports (`--format html`).
 - **Native SARIF 2.1.0 & 20-tool MCP (`august mcp`)**: Upload SARIF directly to GitHub Code Scanning, or connect `august mcp` over stdio JSON-RPC 2.0 to Cursor, Claude Code, VS Code, Zed, and Devin.
 
 ## Quickstart

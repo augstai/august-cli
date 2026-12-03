@@ -12,7 +12,7 @@ const pkg = require("../package.json");
 const VERSION = process.env.AUGUST_CLI_VERSION || pkg.version;
 const BASE_URL =
   process.env.AUGUST_CLI_RELEASE_BASE ||
-  `https://api.august.so/releases/cli/v${VERSION}`;
+  `https://github.com/augstai/august-cli/releases/download/v${VERSION}`;
 
 function resolveTarget() {
   const platform = process.platform;

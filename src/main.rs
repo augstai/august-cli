@@ -25,6 +25,10 @@ use august_cli::{
     finding::{FINDING_PATH, RetestVerdict, TRAJECTORY_PATH, load_finding, replay_finding},
     mcp::serve_stdio,
     planner::{MultiAgentConfig, run_autonomous_retest, run_multi_agent_attack},
+    pqc::{
+        PqcFormat, PqcScanOptions, render_cbom, render_html, render_json, render_terminal,
+        run_pqc_scan, write_report_file,
+    },
     recon::{run_local_recon, start_recording_proxy_on},
     sandbox::{
         create_challenge, create_sandbox, exec_in_sandbox, fetch_evidence,
@@ -38,9 +42,12 @@ use august_cli::{
 
 #[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
 enum OutputFormat {
+    #[value(alias = "terminal")]
     Text,
     Json,
     Sarif,
+    Cbom,
+    Html,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -84,7 +91,7 @@ struct Cli {
     #[arg(long, global = true, help = "Emit machine-readable JSON output")]
     json: bool,
 
-    #[arg(long, global = true, value_enum, help = "Output format (text, json, or sarif)")]
+    #[arg(long, global = true, value_enum, help = "Output format (text/terminal, json, sarif, cbom, or html)")]
     format: Option<OutputFormat>,
 
     #[arg(long, global = true, help = "Optional file path to write SARIF 2.1.0 results (for GitHub Code Scanning)")]
@@ -585,6 +592,36 @@ enum Commands {
 
     #[command(about = "Start stdio Model Context Protocol (MCP) server for Cursor, VS Code, Zed, or Devin")]
     Mcp,
+
+    #[command(
+        about = "60-second Post-Quantum Cryptography (PQC) readiness scanner: repo/config inventory, optional TLS/SSH/MCP probes, CycloneDX 1.6 CBOM & HTML reports",
+        after_help = "Examples:\n  august pqc .\n  august pqc --repo ./backend --format cbom --out cbom.json\n  august pqc --target api.example.com --ssh bastion.example.com --mcp https://mcp.example.com/mcp\n  august pqc . --format html --out pqc-report.html"
+    )]
+    Pqc {
+        #[arg(help = "Local repository or directory path to inventory (optional; defaults to workspace when no live probes are specified)")]
+        path: Option<PathBuf>,
+
+        #[arg(long, help = "Explicit repository or config directory path to inventory")]
+        repo: Option<PathBuf>,
+
+        #[arg(long = "target", value_name = "HOST[:PORT]", help = "Opt-in read-only live TLS probe (checks TLS 1.3, X25519MLKEM768 hybrid KEX, cert alg, CDN edge)")]
+        targets: Vec<String>,
+
+        #[arg(long = "ssh", value_name = "HOST[:PORT]", help = "Opt-in read-only live SSH KEXINIT probe (checks mlkem768x25519-sha256 / sntrup761x25519-sha512 & host keys)")]
+        ssh_targets: Vec<String>,
+
+        #[arg(long = "mcp", value_name = "URL", help = "Opt-in read-only live MCP endpoint probe (TLS PQ hybrid KEX + OAuth/JWKS signing algorithms)")]
+        mcp_targets: Vec<String>,
+
+        #[arg(long, value_name = "PATH", help = "Write rendered output (terminal, json, cbom, or html) to a file")]
+        out: Option<PathBuf>,
+
+        #[arg(long, default_value_t = 8, help = "Per-probe network timeout in seconds (1..=30)")]
+        timeout: u64,
+
+        #[arg(long, default_value_t = 25_000, help = "Maximum repository files to scan")]
+        max_files: usize,
+    },
 }
 
 fn print_overview(style: Style) {
@@ -637,6 +674,11 @@ fn print_overview(style: Style) {
     );
     println!(
         "     {}   {}",
+        style.copper("august pqc              "),
+        style.muted("60-second PQC readiness scanner, CycloneDX 1.6 CBOM & HTML report")
+    );
+    println!(
+        "     {}   {}",
         style.copper("august mcp              "),
         style.muted("Expose August tools to Cursor, VS Code, or Zed over stdio\n")
     );
@@ -667,6 +709,7 @@ fn run() -> Result<ExitCode> {
         Style::detect(cli.no_color)
     };
 
+    let explicit_project = cli.project.is_some();
     let project_root = match cli.project {
         Some(dir) => dir,
         None => std::env::current_dir().context("Cannot determine current working directory")?,
@@ -679,7 +722,7 @@ fn run() -> Result<ExitCode> {
                 serde_json::to_string_pretty(&json!({
                     "name": "august",
                     "version": env!("CARGO_PKG_VERSION"),
-                    "commands": ["auth", "account", "keys", "billing", "login", "logout", "upgrade", "status", "routes", "findings", "retest", "scan", "review", "attack", "fix", "ci", "sandbox", "recon", "skills", "session", "mcp"]
+                    "commands": ["auth", "account", "keys", "billing", "login", "logout", "upgrade", "status", "routes", "findings", "retest", "scan", "review", "attack", "fix", "ci", "sandbox", "recon", "skills", "session", "mcp", "pqc"]
                 }))?
             );
         } else {
@@ -2507,6 +2550,88 @@ fn run() -> Result<ExitCode> {
 
         Commands::Mcp => {
             serve_stdio(&project_root)?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Pqc {
+            path,
+            repo,
+            targets,
+            ssh_targets,
+            mcp_targets,
+            out,
+            timeout,
+            max_files,
+        } => {
+            let pqc_format = if cli.json {
+                PqcFormat::Json
+            } else {
+                match cli.format {
+                    None | Some(OutputFormat::Text) => PqcFormat::Terminal,
+                    Some(OutputFormat::Json) => PqcFormat::Json,
+                    Some(OutputFormat::Cbom) => PqcFormat::Cbom,
+                    Some(OutputFormat::Html) => PqcFormat::Html,
+                    Some(OutputFormat::Sarif) => {
+                        anyhow::bail!(
+                            "august pqc supports --format terminal, json, cbom, or html (use --format cbom for CycloneDX 1.6 CBOM)."
+                        );
+                    }
+                }
+            };
+
+            let has_live_probes =
+                !targets.is_empty() || !ssh_targets.is_empty() || !mcp_targets.is_empty();
+            let repo_path = repo.or(path).or_else(|| {
+                if !has_live_probes || explicit_project {
+                    Some(project_root.clone())
+                } else {
+                    None
+                }
+            });
+
+            let report = run_pqc_scan(&PqcScanOptions {
+                repo_path,
+                tls_targets: targets,
+                ssh_targets,
+                mcp_targets,
+                timeout_secs: timeout,
+                max_files,
+            })?;
+
+            let rendered = match pqc_format {
+                PqcFormat::Terminal => {
+                    let render_style = if out.is_some() { Style::plain() } else { style };
+                    render_terminal(&report, render_style)
+                }
+                PqcFormat::Json => render_json(&report)?,
+                PqcFormat::Cbom => render_cbom(&report)?,
+                PqcFormat::Html => render_html(&report),
+            };
+
+            if let Some(out_path) = out {
+                write_report_file(&out_path, &rendered)?;
+                let fmt_label = match pqc_format {
+                    PqcFormat::Terminal => "terminal",
+                    PqcFormat::Json => "json",
+                    PqcFormat::Cbom => "cbom (CycloneDX 1.6)",
+                    PqcFormat::Html => "html",
+                };
+                println!(
+                    "{} Wrote PQC {} report -> {} (grade {} · {}/100 · {} findings)",
+                    style.ok("[OK]"),
+                    fmt_label,
+                    out_path.display(),
+                    report.summary.grade,
+                    report.summary.score,
+                    report.summary.total_findings
+                );
+            } else {
+                print!("{rendered}");
+                if !rendered.ends_with('\n') {
+                    println!();
+                }
+            }
+
             Ok(ExitCode::SUCCESS)
         }
     }

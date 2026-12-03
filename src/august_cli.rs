@@ -7,6 +7,7 @@ pub mod finding;
 pub mod llm;
 pub mod mcp;
 pub mod planner;
+pub mod pqc;
 pub mod recon;
 pub mod sandbox;
 pub mod sarif;
