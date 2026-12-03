@@ -2,3 +2,4 @@
 /npm/bin/august-bin
 /npm/bin/.august-version
 /npm/*.tgz
+.DS_Store
